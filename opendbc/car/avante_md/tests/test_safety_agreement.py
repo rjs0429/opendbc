@@ -3,6 +3,7 @@
 import unittest
 
 from opendbc.car.avante_md.tests import test_carstate as port
+from opendbc.car.avante_md.values import CanBus
 from opendbc.safety.tests import common
 from opendbc.safety.tests import test_avante_md as panda
 
@@ -16,9 +17,9 @@ def port_allows(tcu1=5, tcu2=3, clu1=None, clu2=None, eps=None) -> bool:
   case.vehicle["TCU1"]["CUR_GR"] = tcu1
   case.vehicle["TCU2"]["CUR_GR"] = tcu2
   for k, v in (clu1 or {}).items():
-    case.vehicle["CLU1"][k] = v
+    case.cluster["CLU1"][k] = v
   for k, v in (clu2 or {}).items():
-    case.vehicle["CLU2"][k] = v
+    case.cluster["CLU2"][k] = v
   for (msg, sig), v in (eps or {}).items():
     case.eps[msg][sig] = v
   for _ in range(3):
@@ -38,7 +39,7 @@ def panda_allows(tcu1=5, tcu2=3, parking_brake=False, drv_door=0, ast_door=0, be
     dat[0] = (drv_door & 0x3) << 6
     dat[2] = belt & 0x3
     dat[6] = ((cnt & 0xF) << 2) | ((ast_door & 0x3) << 6)
-    return common.make_msg(0, CLU2, 8, bytes(dat))
+    return common.make_msg(CanBus.CLUSTER, CLU2, 8, bytes(dat))
 
   for t in (0, STABILIZE_US, 2 * STABILIZE_US):
     case.safety.set_timer(t)

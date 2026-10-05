@@ -62,3 +62,25 @@ def create_clu1(raw_clu1: bytes, sw_state: int, sw_main: int) -> CanData:
   dat[3] = (dat[3] & ~0x01) | (sw_main & 0x01)
 
   return CanData(CLU1, bytes(dat), CanBus.VEHICLE)
+
+
+class Clu1Copier:
+  """Presses a cruise button by copying each new cluster CLU1 once, from the first frame of the press to a few frames
+  after it with the buttons released. panda holds the cluster's own frame back while the copies keep coming, so the
+  powertrain hears CLU1 at the cluster's own rate with only the cruise switch bits changed."""
+  RELEASE_COPIES = 2
+
+  def __init__(self):
+    self._copied_nanos: int | None = None
+    self._release_left = 0
+
+  def update(self, raw_clu1: bytes, rx_nanos: int, sw_state: int, sw_main: int) -> CanData | None:
+    pressed = sw_state != CLU1_SW_NONE or sw_main != 0
+    if pressed:
+      self._release_left = self.RELEASE_COPIES
+    if rx_nanos == self._copied_nanos or not (pressed or self._release_left):
+      return None
+    if not pressed:
+      self._release_left -= 1
+    self._copied_nanos = rx_nanos
+    return create_clu1(raw_clu1, sw_state, sw_main)

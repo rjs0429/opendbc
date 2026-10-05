@@ -20,8 +20,10 @@
 #define AVANTE_MD_CLU2    0x690U
 
 // ── Bus IDs ──────────────────────────────────────────────────────────────────
+// The harness keeps the MDPS and the cluster on bus 2, apart from the rest of the car.
 #define AVANTE_MD_VEHICLE_BUS 0U
 #define AVANTE_MD_EPS_BUS     2U
+#define AVANTE_MD_CLUSTER_BUS 2U
 
 // ── Timing thresholds (microseconds) ─────────────────────────────────────────
 #define AVANTE_MD_STALE_FAST_US     100000U
@@ -33,6 +35,7 @@
 #define AVANTE_MD_CLU1_MUTE_US      1000000U
 #define AVANTE_MD_CLU1_RELEASE_US   100000U
 #define AVANTE_MD_OP_VSM1_RECENT_US 30000U
+#define AVANTE_MD_OP_CLU1_RECENT_US 50000U
 #define AVANTE_MD_STABILIZE_US      100000U
 
 // ── Signal value constants ────────────────────────────────────────────────────
@@ -102,8 +105,12 @@ static bool     avante_md_steer_req_violation_latched = false;
 // newer frames, so a TX is matched against a short history rather than the newest frame alone.
 #define AVANTE_MD_CLU1_HISTORY 8U
 static uint8_t  avante_md_clu1_hist[AVANTE_MD_CLU1_HISTORY][8];
+static uint32_t avante_md_clu1_hist_seq[AVANTE_MD_CLU1_HISTORY];
 static uint8_t  avante_md_clu1_hist_len       = 0U;
 static uint8_t  avante_md_clu1_hist_idx       = 0U;
+static uint32_t avante_md_clu1_rx_seq         = 0U;
+static uint32_t avante_md_clu1_copied_seq     = 0U;
+static bool     avante_md_clu1_holding        = false;
 static bool     avante_md_clu1_tx_seen        = false;
 static uint32_t avante_md_clu1_tx_last_time   = 0U;
 static bool     avante_md_clu1_pressing       = false;
@@ -306,7 +313,7 @@ static int avante_md_get_vsm_torque(const CANPacket_t *msg) {
 // ── Readiness predicate helpers ───────────────────────────────────────────────
 
 // Returns true when all Vehicle bus messages are fresh AND rx_check passes for
-// VSM1/TCU2 (checksum+counter) and CLU1/CLU2 (counter).
+// VSM1/TCU2 (checksum+counter).
 static bool avante_md_vehicle_bus_ready(uint32_t now) {
   bool messages_fresh =
       !avante_md_rx_state_stale(&avante_md_tcs1_state,    now, AVANTE_MD_STALE_FAST_US) &&
@@ -314,36 +321,36 @@ static bool avante_md_vehicle_bus_ready(uint32_t now) {
       !avante_md_rx_state_stale(&avante_md_tcs5_state,    now, AVANTE_MD_STALE_FAST_US) &&
       !avante_md_rx_state_stale(&avante_md_esp2_state,    now, AVANTE_MD_STALE_FAST_US) &&
       !avante_md_rx_state_stale(&avante_md_whl_pul_state, now, AVANTE_MD_STALE_FAST_US) &&
-      !avante_md_rx_state_stale(&avante_md_clu1_state,    now, AVANTE_MD_STALE_FAST_US) &&
-      !avante_md_rx_state_stale(&avante_md_clu2_state,    now, AVANTE_MD_STALE_10HZ_US) &&
       !avante_md_rx_state_stale(&avante_md_tcu1_state,    now, AVANTE_MD_STALE_FAST_US) &&
       !avante_md_rx_state_stale(&avante_md_tcu2_state,    now, AVANTE_MD_STALE_FAST_US);
 
   bool safety_checks_pass =
       avante_md_rx_check_valid((int)AVANTE_MD_VSM1, AVANTE_MD_VEHICLE_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_TCU2, AVANTE_MD_VEHICLE_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_CLU1, AVANTE_MD_VEHICLE_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_CLU2, AVANTE_MD_VEHICLE_BUS);
+      avante_md_rx_check_valid((int)AVANTE_MD_TCU2, AVANTE_MD_VEHICLE_BUS);
 
   return messages_fresh && safety_checks_pass;
 }
 
 // Returns true when all EPS bus messages are fresh AND rx_check passes for
-// VSM2/SAS1 (checksum+counter).
+// VSM2/SAS1 (checksum+counter) and CLU1/CLU2 (counter).
 static bool avante_md_eps_bus_ready(uint32_t now) {
   bool messages_fresh =
       !avante_md_rx_state_stale(&avante_md_vsm2_state,  now, AVANTE_MD_STALE_FAST_US) &&
       !avante_md_rx_state_stale(&avante_md_sas1_state,  now, AVANTE_MD_STALE_FAST_US) &&
-      !avante_md_rx_state_stale(&avante_md_mdps1_state, now, AVANTE_MD_STALE_10HZ_US);
+      !avante_md_rx_state_stale(&avante_md_mdps1_state, now, AVANTE_MD_STALE_10HZ_US) &&
+      !avante_md_rx_state_stale(&avante_md_clu1_state,  now, AVANTE_MD_STALE_FAST_US) &&
+      !avante_md_rx_state_stale(&avante_md_clu2_state,  now, AVANTE_MD_STALE_10HZ_US);
 
   bool safety_checks_pass =
       avante_md_rx_check_valid((int)AVANTE_MD_VSM2, AVANTE_MD_EPS_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_SAS1, AVANTE_MD_EPS_BUS);
+      avante_md_rx_check_valid((int)AVANTE_MD_SAS1, AVANTE_MD_EPS_BUS) &&
+      avante_md_rx_check_valid((int)AVANTE_MD_CLU1, AVANTE_MD_CLUSTER_BUS) &&
+      avante_md_rx_check_valid((int)AVANTE_MD_CLU2, AVANTE_MD_CLUSTER_BUS);
 
   return messages_fresh && safety_checks_pass;
 }
 
-// Returns true when all Vehicle bus content conditions are normal.
+// Returns true when the ESC, gear, doors, seatbelt and parking brake allow control.
 static bool avante_md_vehicle_state_normal(void) {
   return avante_md_vsm1_normal       &&
          avante_md_tcu1_drive        &&
@@ -465,10 +472,10 @@ static bool avante_md_vsm1_tx_msg_valid(const CANPacket_t *msg, uint32_t now) {
 // ── TX CLU1 cruise switch checks ─────────────────────────────────────────────
 
 // Every byte outside the cruise switch bits must equal one of the cluster's recent frames, so
-// speed, odometer, counter and parity can never be forged.
-static bool avante_md_clu1_tx_is_copy(const CANPacket_t *msg) {
+// speed, odometer, counter and parity can never be forged. Returns that frame's sequence number, 0 if none.
+static uint32_t avante_md_clu1_tx_copied_seq(const CANPacket_t *msg) {
   static const uint8_t AVANTE_MD_CLU1_COPIED[6] = {1U, 2U, 4U, 5U, 6U, 7U};
-  bool copy = false;
+  uint32_t seq = 0U;
 
   for (uint8_t h = 0U; h < avante_md_clu1_hist_len; h++) {
     const uint8_t *genuine = avante_md_clu1_hist[h];
@@ -480,10 +487,10 @@ static bool avante_md_clu1_tx_is_copy(const CANPacket_t *msg) {
       }
     }
     if (match) {
-      copy = true;
+      seq = avante_md_clu1_hist_seq[h];
     }
   }
-  return copy;
+  return seq;
 }
 
 // Vehicle conditions required to press SET. The MAIN bit is deliberately not gated: MAIN alone
@@ -538,9 +545,11 @@ static bool avante_md_clu1_tx_msg_valid(const CANPacket_t *msg, uint32_t now) {
   uint8_t sw_state = msg->data[0] & AVANTE_MD_CLU1_SW_MASK;
   bool    sw_main  = (msg->data[3] & AVANTE_MD_CLU1_MAIN_MASK) != 0U;
 
-  bool valid = (avante_md_clu1_hist_len > 0U) &&
+  // Each cluster frame is copied at most once and in order, so the powertrain never hears CLU1 faster than the
+  // cluster sends it.
+  uint32_t copied = avante_md_clu1_tx_copied_seq(msg);
+  bool valid = (copied > avante_md_clu1_copied_seq) &&
                !avante_md_rx_state_stale(&avante_md_clu1_state, now, AVANTE_MD_CLU1_RX_RECENT_US) &&
-               avante_md_clu1_tx_is_copy(msg) &&
                ((sw_state == 0U) || (sw_state == AVANTE_MD_CLU1_SW_SET) || (sw_state == AVANTE_MD_CLU1_SW_CANCEL));
 
   if (valid && (sw_state == AVANTE_MD_CLU1_SW_SET)) {
@@ -556,6 +565,10 @@ static bool avante_md_clu1_tx_msg_valid(const CANPacket_t *msg, uint32_t now) {
 
   if (valid) {
     valid = avante_md_clu1_press_gate(now, (sw_state != 0U) || sw_main);
+  }
+
+  if (valid) {
+    avante_md_clu1_copied_seq = copied;
   }
 
   return valid;
@@ -604,24 +617,6 @@ static void avante_md_rx_hook(const CANPacket_t *msg) {
       avante_md_update_rx_state(&avante_md_whl_pul_state, now);
     }
 
-    if (msg->addr == AVANTE_MD_CLU1) {
-      avante_md_update_rx_state(&avante_md_clu1_state, now);
-      avante_md_parking_brake_off = avante_md_clu1_parking_brake_off(msg);
-      for (uint8_t i = 0U; i < 8U; i++) {
-        avante_md_clu1_hist[avante_md_clu1_hist_idx][i] = msg->data[i];
-      }
-      avante_md_clu1_hist_idx = (avante_md_clu1_hist_idx + 1U) % AVANTE_MD_CLU1_HISTORY;
-      if (avante_md_clu1_hist_len < AVANTE_MD_CLU1_HISTORY) {
-        avante_md_clu1_hist_len++;
-      }
-    }
-
-    if (msg->addr == AVANTE_MD_CLU2) {
-      avante_md_update_rx_state(&avante_md_clu2_state, now);
-      avante_md_doors_closed     = avante_md_clu2_doors_closed(msg);
-      avante_md_seatbelt_latched = avante_md_clu2_seatbelt_latched(msg);
-    }
-
     if (msg->addr == AVANTE_MD_TCU1) {
       avante_md_update_rx_state(&avante_md_tcu1_state, now);
       avante_md_tcu1_drive = avante_md_tcu1_in_drive(msg);
@@ -647,6 +642,28 @@ static void avante_md_rx_hook(const CANPacket_t *msg) {
 
     if (msg->addr == AVANTE_MD_MDPS1) {
       avante_md_update_rx_state(&avante_md_mdps1_state, now);
+    }
+  }
+
+  if (msg->bus == (unsigned char)AVANTE_MD_CLUSTER_BUS) {
+    if (msg->addr == AVANTE_MD_CLU1) {
+      avante_md_update_rx_state(&avante_md_clu1_state, now);
+      avante_md_parking_brake_off = avante_md_clu1_parking_brake_off(msg);
+      avante_md_clu1_rx_seq++;
+      for (uint8_t i = 0U; i < 8U; i++) {
+        avante_md_clu1_hist[avante_md_clu1_hist_idx][i] = msg->data[i];
+      }
+      avante_md_clu1_hist_seq[avante_md_clu1_hist_idx] = avante_md_clu1_rx_seq;
+      avante_md_clu1_hist_idx = (avante_md_clu1_hist_idx + 1U) % AVANTE_MD_CLU1_HISTORY;
+      if (avante_md_clu1_hist_len < AVANTE_MD_CLU1_HISTORY) {
+        avante_md_clu1_hist_len++;
+      }
+    }
+
+    if (msg->addr == AVANTE_MD_CLU2) {
+      avante_md_update_rx_state(&avante_md_clu2_state, now);
+      avante_md_doors_closed     = avante_md_clu2_doors_closed(msg);
+      avante_md_seatbelt_latched = avante_md_clu2_seatbelt_latched(msg);
     }
   }
 
@@ -684,6 +701,7 @@ static bool avante_md_tx_hook(const CANPacket_t *msg) {
     if (tx) {
       avante_md_clu1_tx_seen      = true;
       avante_md_clu1_tx_last_time = now;
+      avante_md_clu1_holding      = true;
     }
   }
 
@@ -713,6 +731,17 @@ static bool avante_md_fwd_hook(int bus_num, int addr) {
     } else {
       // no action
     }
+  }
+
+  // While openpilot copies the cluster's CLU1 to press a cruise button, its copies are the only CLU1 the
+  // powertrain hears; the cluster's own frames pass again once the copies stop.
+  if ((addr == (int)AVANTE_MD_CLU1) && (bus_num == (int)AVANTE_MD_CLUSTER_BUS)) {
+    uint32_t now = microsecond_timer_get();
+    if (avante_md_clu1_holding &&
+        (safety_get_ts_elapsed(now, avante_md_clu1_tx_last_time) > AVANTE_MD_OP_CLU1_RECENT_US)) {
+      avante_md_clu1_holding = false;
+    }
+    block = avante_md_clu1_holding;
   }
 
   return block;
@@ -749,9 +778,13 @@ static void avante_md_reset_state(void) {
     for (uint8_t j = 0U; j < 8U; j++) {
       avante_md_clu1_hist[i][j] = 0U;
     }
+    avante_md_clu1_hist_seq[i] = 0U;
   }
   avante_md_clu1_hist_len     = 0U;
   avante_md_clu1_hist_idx     = 0U;
+  avante_md_clu1_rx_seq       = 0U;
+  avante_md_clu1_copied_seq   = 0U;
+  avante_md_clu1_holding      = false;
   avante_md_clu1_tx_seen      = false;
   avante_md_clu1_tx_last_time = 0U;
   avante_md_clu1_pressing     = false;
@@ -788,13 +821,6 @@ static safety_config avante_md_init(uint16_t param) {
               .ignore_quality_flag = true}, {0}, {0}}},
     {.msg = {{AVANTE_MD_WHL_PUL, AVANTE_MD_VEHICLE_BUS, 8, 100U,
               .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
-    // Vehicle bus — counter required (CLU1, CLU2)
-    {.msg = {{AVANTE_MD_CLU1, AVANTE_MD_VEHICLE_BUS, 8, 50U,
-              .ignore_checksum = true, .max_counter = 127U,
-              .ignore_quality_flag = true}, {0}, {0}}},
-    {.msg = {{AVANTE_MD_CLU2, AVANTE_MD_VEHICLE_BUS, 8, 10U,
-              .ignore_checksum = true, .max_counter = 15U,
-              .ignore_quality_flag = true}, {0}, {0}}},
     // Vehicle bus — staleness only (TCU1)
     {.msg = {{AVANTE_MD_TCU1, AVANTE_MD_VEHICLE_BUS, 8, 100U,
               .ignore_checksum = true, .ignore_counter = true,
@@ -810,6 +836,13 @@ static safety_config avante_md_init(uint16_t param) {
     // EPS bus — staleness only (MDPS1)
     {.msg = {{AVANTE_MD_MDPS1, AVANTE_MD_EPS_BUS, 3, 100U,
               .ignore_checksum = true, .ignore_counter = true,
+              .ignore_quality_flag = true}, {0}, {0}}},
+    // Cluster bus — counter required (CLU1, CLU2)
+    {.msg = {{AVANTE_MD_CLU1, AVANTE_MD_CLUSTER_BUS, 8, 50U,
+              .ignore_checksum = true, .max_counter = 127U,
+              .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{AVANTE_MD_CLU2, AVANTE_MD_CLUSTER_BUS, 8, 10U,
+              .ignore_checksum = true, .max_counter = 15U,
               .ignore_quality_flag = true}, {0}, {0}}},
   };
 

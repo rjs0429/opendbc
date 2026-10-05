@@ -55,6 +55,7 @@ class CruiseStateMachine:
     self._press_start = 0
     self._settle_until: int | None = None
     self._pressing = False
+    self._release_nanos: int | None = None
     self._main_attempts = 0
     self._set_attempts = 0
     self._cancel_attempts = 0
@@ -123,19 +124,25 @@ class CruiseStateMachine:
         self._pressing = False
         self._settle_until = now + settle_nanos
     elif self._settle_until is None:
-      self._pressing = True
-      self._press_start = now
+      if self._release_heard(now):
+        self._pressing = True
+        self._press_start = now
     elif now >= self._settle_until:
       self._settle_until = None
       done = False
 
     return done
 
+  def _release_heard(self, now: int) -> bool:
+    return self._release_nanos is None or now - self._release_nanos >= CruiseParams.RELEASE_NANOS
+
   def update(self, now: int, long_press: bool, lamps_valid: bool, lamp_main: bool, lamp_set: bool,
              v_cluster_kph: float, precond: bool, clu1_fresh: bool, brake: bool | None = None,
              follow_active: bool = False, request: ButtonRequest = ButtonRequest.NONE,
              coast_requested: bool = False) -> None:
     self.tap_event = None
+    if self.transmitting:
+      self._release_nanos = now
     self._main_lamp = lamp_main
     self._set_lamp = lamp_set
     if self._cancel_unsupported_since is not None and now - self._cancel_unsupported_since >= CruiseParams.CANCEL_RETRY_NANOS:
@@ -242,7 +249,7 @@ class CruiseStateMachine:
         self._on_set_lamp_lost(now, follow_active)
       elif request == ButtonRequest.CANCEL:
         self._start_cancel(now)
-      elif request == ButtonRequest.DECEL:
+      elif request == ButtonRequest.DECEL and self._release_heard(now):
         self._goto(CruiseState.TAP, now)
         self._tap_released = False
         self.sw_state = CLU1_SW_SET

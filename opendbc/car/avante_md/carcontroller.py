@@ -21,6 +21,7 @@ class CarController(CarControllerBase):
     self.control_ready_stable_last = False
     self.control_ready_start_nanos = 0
     self.cruise = CruiseStateMachine()
+    self.clu1_copier = avantecan.Clu1Copier()
     self.follow = FollowController()
     self.follow_command: FollowCommand | None = None
 
@@ -82,10 +83,10 @@ class CarController(CarControllerBase):
     self.follow.after_buttons(now_nanos, self.cruise)
     CS.follow_v_user_kph = self.follow.v_user_kph
 
-    # The cluster's own released frame lands between ours, so a press is sent every cycle rather
-    # than once per cluster frame.
-    if self.cruise.transmitting and clu1_fresh:
-      can_sends.append(avantecan.create_clu1(CS.clu1_rx_raw, self.cruise.sw_state, self.cruise.sw_main))
+    if clu1_fresh:
+      clu1 = self.clu1_copier.update(CS.clu1_rx_raw, CS.clu1_rx_nanos, self.cruise.sw_state, self.cruise.sw_main)
+      if clu1 is not None:
+        can_sends.append(clu1)
 
     self.apply_torque_last = apply_torque if control_ready_stable else 0
     self.control_ready_last = control_ready

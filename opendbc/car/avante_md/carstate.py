@@ -167,24 +167,25 @@ class CarState(CarStateBase):
     for t, frames in can_packets:
       self.can_update_nanos = max(self.can_update_nanos, t)
       for addr, dat, src in frames:
-        if src != CanBus.VEHICLE or len(dat) != 8:
+        if len(dat) != 8:
           continue
-        if addr in FOLLOW_ADDRS:
-          self.follow_decoder.update_frame(addr, bytes(dat), t)
-        if addr == VSM1:
-          self.vsm1_rx_raw = bytes(dat)
-          self.vsm1_rx_nanos = t
-          self.vsm1_normal = vsm1_is_normal_state(self.vsm1_rx_raw)
-        elif addr == CLU1:
+        if src == CanBus.VEHICLE:
+          if addr in FOLLOW_ADDRS:
+            self.follow_decoder.update_frame(addr, bytes(dat), t)
+          if addr == VSM1:
+            self.vsm1_rx_raw = bytes(dat)
+            self.vsm1_rx_nanos = t
+            self.vsm1_normal = vsm1_is_normal_state(self.vsm1_rx_raw)
+        elif src == CanBus.CLUSTER and addr == CLU1:
           self.clu1_rx_raw = bytes(dat)
           self.clu1_rx_nanos = t
 
   def update(self, can_parsers) -> structs.CarState:
     cp_vehicle = can_parsers[Bus.pt]
-    cp_eps = can_parsers[Bus.adas]
+    cp_eps = cp_cluster = can_parsers[Bus.adas]
     ret = structs.CarState()
 
-    self.is_metric = cp_vehicle.vl["CLU1"]["CF_Clu_SPEED_UNIT"] == 0
+    self.is_metric = cp_cluster.vl["CLU1"]["CF_Clu_SPEED_UNIT"] == 0
     speed_conv = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
 
     wheel_speeds = (
@@ -204,7 +205,7 @@ class CarState(CarStateBase):
 
     self.parse_wheel_speeds(ret, *wheel_speeds)
     ret.standstill = ret.vEgoRaw < 0.1
-    ret.vEgoCluster = cp_vehicle.vl["CLU1"]["CF_Clu_Vanz"] * speed_conv
+    ret.vEgoCluster = cp_cluster.vl["CLU1"]["CF_Clu_Vanz"] * speed_conv
 
     sas_valid = cp_eps.vl["SAS1"]["SAS_Stat"] == AVANTE_VALID_SAS_STAT
     if sas_valid:
@@ -252,13 +253,13 @@ class CarState(CarStateBase):
     ret.brake = 0
     ret.brakePressed = False
     ret.gasPressed = False
-    ret.parkingBrake = cp_vehicle.vl["CLU1"]["CF_Clu_ParkBrakeSw"] != 0
+    ret.parkingBrake = cp_cluster.vl["CLU1"]["CF_Clu_ParkBrakeSw"] != 0
 
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(
-      120, cp_vehicle.vl["CLU2"]["CF_Clu_TurnSigLh"], cp_vehicle.vl["CLU2"]["CF_Clu_TurnSigRh"])
-    ret.doorOpen = bool(cp_vehicle.vl["CLU2"]["CF_Clu_DrvDrSw"] or
-                        cp_vehicle.vl["CLU2"]["CF_Clu_AstDrSw"])
-    ret.seatbeltUnlatched = cp_vehicle.vl["CLU2"]["CF_Clu_DrvSeatBeltSw"] != 0
+      120, cp_cluster.vl["CLU2"]["CF_Clu_TurnSigLh"], cp_cluster.vl["CLU2"]["CF_Clu_TurnSigRh"])
+    ret.doorOpen = bool(cp_cluster.vl["CLU2"]["CF_Clu_DrvDrSw"] or
+                        cp_cluster.vl["CLU2"]["CF_Clu_AstDrSw"])
+    ret.seatbeltUnlatched = cp_cluster.vl["CLU2"]["CF_Clu_DrvSeatBeltSw"] != 0
 
     tcu1_cur_gr = int(cp_vehicle.vl["TCU1"]["CUR_GR"])
     tcu2_cur_gr = int(cp_vehicle.vl["TCU2"]["CUR_GR"])
@@ -297,7 +298,7 @@ class CarState(CarStateBase):
     should_be_active = not unsafe_vehicle_state and not ret.steerFaultTemporary and not ret.steerFaultPermanent
     self.should_be_active = should_be_active
 
-    eco_signal = int(cp_vehicle.vl["CLU2"]["CF_Clu_ActiveEcoSW"])
+    eco_signal = int(cp_cluster.vl["CLU2"]["CF_Clu_ActiveEcoSW"])
     self.cruise_long_press = self.eco_long.update(eco_signal, self.can_update_nanos)
     if self.eco_long.consumed:
       self.eco_btn.reset()
@@ -329,8 +330,6 @@ class CarState(CarStateBase):
     vehicle_bus_messages = [
       ("VSM1", 100),
       ("TCS5", 50),
-      ("CLU1", 50),
-      ("CLU2", 10),
       ("EMS6", 100),
       ("TCU1", 100),
       ("TCU2", 100),
@@ -339,6 +338,8 @@ class CarState(CarStateBase):
     eps_bus_messages = [
       ("VSM2", 100),
       ("SAS1", 100),
+      ("CLU1", 50),
+      ("CLU2", 10),
     ]
 
     return {

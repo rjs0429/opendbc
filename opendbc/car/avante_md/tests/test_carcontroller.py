@@ -70,12 +70,12 @@ class TestAvanteMdCruiseSend(unittest.TestCase):
     for _ in range(10):
       self.assertEqual([], self._step())
 
-  def test_pressing_injects_every_cycle(self):
+  def test_pressing_copies_each_cluster_frame_once(self):
     self._step()
     self._step(long_press=True)
 
     self.assertEqual(1, len(self._step()))
-    self.assertEqual(1, len(self._step(new_frame=False)))
+    self.assertEqual([], self._step(new_frame=False))
     self.assertEqual(1, len(self._step()))
 
   def test_no_set_speed_reported_while_disengaged(self):

@@ -3,11 +3,12 @@ import unittest
 from collections import defaultdict
 
 from opendbc.car import Bus, gen_empty_fingerprint, structs
-from opendbc.car.avante_md.avantecan import VSM1, VSM1_STALE_NANOS, vsm1_checksum
+from opendbc.car.avante_md.avantecan import CLU1, VSM1, VSM1_STALE_NANOS, vsm1_checksum
 from opendbc.car.avante_md.carstate import AVANTE_FAULT_PERMANENT_FRAMES, CarState, MomentaryButtonDoubleClick
 from opendbc.car.avante_md.values import CruiseParams
 from opendbc.car.avante_md.interface import CarInterface
 from opendbc.car.avante_md.values import CAR, CanBus
+from opendbc.car.common.conversions import Conversions as CV
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
@@ -35,7 +36,7 @@ class TestAvanteMdCarState(unittest.TestCase):
     CP = CarInterface.get_params(CAR.AVANTE_MD_2012, gen_empty_fingerprint(), [], False, False, False)
     self.CS = CarState(CP)
     self.vehicle = nested_vl()
-    self.eps = nested_vl()
+    self.eps = self.cluster = nested_vl()
     self.parsers = {
       Bus.pt: FakeCANParser(self.vehicle),
       Bus.adas: FakeCANParser(self.eps),
@@ -44,12 +45,12 @@ class TestAvanteMdCarState(unittest.TestCase):
     self._set_normal_signals()
 
   def _set_normal_signals(self):
-    self.vehicle["CLU1"]["CF_Clu_SPEED_UNIT"] = 0
-    self.vehicle["CLU1"]["CF_Clu_Vanz"] = 30
-    self.vehicle["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
-    self.vehicle["CLU2"]["CF_Clu_DrvDrSw"] = 0
-    self.vehicle["CLU2"]["CF_Clu_AstDrSw"] = 0
-    self.vehicle["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0  # 0 = latched per safety spec
+    self.cluster["CLU1"]["CF_Clu_SPEED_UNIT"] = 0
+    self.cluster["CLU1"]["CF_Clu_Vanz"] = 30
+    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
+    self.cluster["CLU2"]["CF_Clu_DrvDrSw"] = 0
+    self.cluster["CLU2"]["CF_Clu_AstDrSw"] = 0
+    self.cluster["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0  # 0 = latched per safety spec
     self.vehicle["TCU1"]["CUR_GR"] = 5   # drive
     self.vehicle["TCU2"]["CUR_GR"] = 1   # drive gear 1
 
@@ -77,31 +78,31 @@ class TestAvanteMdCarState(unittest.TestCase):
   def _eco_double_click(self):
     D = MomentaryButtonDoubleClick.DEBOUNCE_FRAMES
     for _ in range(D):
-      self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
       self._update()
     for _ in range(D):
-      self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
+      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
       self._update()
     ret = None
     for _ in range(D):
-      self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
       ret = self._update()
     return ret
 
   def _eco_hold(self, nanos):
     D = MomentaryButtonDoubleClick.DEBOUNCE_FRAMES
     for _ in range(D):
-      self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
       self._update()
 
     long_press = False
-    self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
+    self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
     end = self.nanos + nanos
     while self.nanos < end:
       self._update()
       long_press |= self.CS.cruise_long_press
 
-    self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+    self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
     for _ in range(D + 1):
       self._update()
       long_press |= self.CS.cruise_long_press
@@ -164,9 +165,9 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_eco_single_click_does_not_disable(self):
     D = MomentaryButtonDoubleClick.DEBOUNCE_FRAMES
     for _ in range(D):
-      self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
+      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
       self._update()
-    self.vehicle["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+    self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
     ret = self._update()
 
     self.assertTrue(self.CS.openpilot_requested)
@@ -212,7 +213,7 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_cancel_event_when_unsafe_state_entered(self):
     self._update()  # default request enables
 
-    self.vehicle["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     ret = self._update()
 
     self.assertFalse(self.CS.lat_active)
@@ -223,7 +224,7 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_cancel_event_fires_only_once_per_transition(self):
     self._update()  # default request enables
 
-    self.vehicle["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     self._update()  # cancel
 
     ret = self._update()  # still unsafe
@@ -252,7 +253,7 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_eco_stays_armed_on_unsafe_condition(self):
     self._update()  # default request enables
 
-    self.vehicle["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     self._update()  # cancel, openpilot_requested stays armed
 
     self.assertTrue(self.CS.openpilot_requested)
@@ -260,10 +261,10 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_eco_reactivates_after_unsafe_clears(self):
     self._update()  # default request enables
 
-    self.vehicle["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     self._update()  # cancel
 
-    self.vehicle["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
+    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
     ret = self._update()  # conditions safe, openpilot_requested=True
 
     self.assertTrue(self.CS.lat_active)
@@ -271,7 +272,7 @@ class TestAvanteMdCarState(unittest.TestCase):
     self.assertFalse(ret.buttonEvents)
 
   def test_no_enable_while_unsafe_state(self):
-    self.vehicle["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     ret = self._update()
 
     self.assertFalse(self.CS.lat_active)
@@ -359,13 +360,13 @@ class TestAvanteMdCarState(unittest.TestCase):
   # ── Seatbelt polarity ─────────────────────────────────────────────────────────
 
   def test_seatbelt_unlatched_when_signal_nonzero(self):
-    self.vehicle["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 1
+    self.cluster["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 1
     ret = self._update()
     self.assertTrue(ret.seatbeltUnlatched)
     self.assertFalse(self.CS.lat_active)
 
   def test_seatbelt_latched_when_signal_zero(self):
-    self.vehicle["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0
+    self.cluster["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0
     ret = self._update()
     self.assertFalse(ret.seatbeltUnlatched)
 
@@ -418,6 +419,38 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_vsm1_fresh_no_fault(self):
     ret = self._update()
     self.assertFalse(ret.steerFaultTemporary)
+
+  # ── Bus sources ───────────────────────────────────────────────────────────────
+
+  def test_cluster_frame_is_taken_from_the_cluster_bus(self):
+    clu1 = bytes([0x00, 0x78, 0x3B, 0x46, 0x5A, 0x11, 0x22, 0x33])
+    self.CS.update_raw_frames([(1, [(CLU1, clu1, CanBus.VEHICLE), (VSM1, normal_vsm1(), CanBus.CLUSTER)])])
+    self.assertIsNone(self.CS.clu1_rx_raw)
+    self.assertIsNone(self.CS.vsm1_rx_raw)
+
+    self.CS.update_raw_frames([(2, [(CLU1, clu1, CanBus.CLUSTER), (VSM1, normal_vsm1(), CanBus.VEHICLE)])])
+    self.assertEqual(clu1, self.CS.clu1_rx_raw)
+    self.assertEqual(2, self.CS.clu1_rx_nanos)
+    self.assertEqual(normal_vsm1(), self.CS.vsm1_rx_raw)
+
+  def test_cluster_values_come_from_the_cluster_bus(self):
+    self.cluster["CLU1"]["CF_Clu_Vanz"] = 55
+    self.cluster["CLU2"]["CF_Clu_TurnSigLh"] = 1
+    ret = self._update()
+    self.assertTrue(self.CS.is_metric)
+    self.assertAlmostEqual(55 * CV.KPH_TO_MS, ret.vEgoCluster, places=5)
+    self.assertTrue(ret.leftBlinker)
+
+    self.cluster["CLU1"]["CF_Clu_SPEED_UNIT"] = 1
+    ret = self._update()
+    self.assertFalse(self.CS.is_metric)
+    self.assertAlmostEqual(55 * CV.MPH_TO_MS, ret.vEgoCluster, places=5)
+
+  def test_cluster_signals_are_parsed_on_the_cluster_bus(self):
+    parsers = CarState.get_can_parsers(self.CS.CP)
+    for msg in ("CLU1", "CLU2"):
+      with self.subTest(msg=msg):
+        self.assertEqual([CanBus.CLUSTER], [p.bus for p in parsers.values() if msg in p.vl])
 
   # ── Permanent fault latch ─────────────────────────────────────────────────────
 

@@ -193,7 +193,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     dat[1] = (gear & 0xF) | ((alive & 0x3) << 4) | ((chksum & 0x3) << 6)
     return common.make_msg(0, 0x440, 8, bytes(dat))
 
-  def _clu1_msg(self, parking_brake=False, cnt=None):
+  def _clu1_msg(self, parking_brake=False, cnt=None, bus=2):
     """CLU1: cluster status including parking brake and alive counter."""
     if cnt is None:
       cnt = self._clu1_cnt
@@ -203,9 +203,9 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     dat[0] = 0x80 if parking_brake else 0x00
     # CF_Clu_AliveCounter: byte2 bits 1-7
     dat[2] = (cnt & 0x7F) << 1
-    return common.make_msg(0, 0x4F0, 8, bytes(dat))
+    return common.make_msg(bus, 0x4F0, 8, bytes(dat))
 
-  def _clu2_msg(self, door_open=False, seatbelt_unlatched=False, cnt=None):
+  def _clu2_msg(self, door_open=False, seatbelt_unlatched=False, cnt=None, bus=2):
     """CLU2: door/seatbelt status with 4-bit alive counter.
 
     DBC signal polarity (safety_state.txt):
@@ -220,7 +220,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     dat[0] = 0x40 if door_open else 0x00        # DrvDrSw bit6
     dat[2] = 0x01 if seatbelt_unlatched else 0x00  # DrvSeatBeltSw bit0
     dat[6] = (cnt & 0xF) << 2                   # AliveCnt2 bits 2-5
-    return common.make_msg(0, 0x690, 8, bytes(dat))
+    return common.make_msg(bus, 0x690, 8, bytes(dat))
 
   # ── Torque command / driver torque interfaces (required by common tests) ──
 
@@ -258,7 +258,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     return bytearray(dat)
 
   def _cruise_rx(self, speed_ms=16.7, gear_drive=True, door_open=False, seatbelt_unlatched=False,
-                 dt_us=20_000):
+                 dt_us=20_000, clu2=True):
     """Advance time, refresh the messages the cruise gate reads, return the genuine CLU1."""
     self._refresh_prereqs_on_tx = False
     self._auto_tx_time_us += dt_us
@@ -268,10 +268,11 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
       self.safety.safety_rx_hook(self._tcs5_msg(speed_kph=speed_ms))
     self.safety.safety_rx_hook(self._tcu1_msg(gear_disp=5 if gear_drive else 0))
     self.safety.safety_rx_hook(self._tcu2_msg(gear=1 if gear_drive else 0))
-    self.safety.safety_rx_hook(self._clu2_msg(door_open=door_open, seatbelt_unlatched=seatbelt_unlatched))
+    if clu2:
+      self.safety.safety_rx_hook(self._clu2_msg(door_open=door_open, seatbelt_unlatched=seatbelt_unlatched))
 
     payload = self._clu1_payload()
-    self.safety.safety_rx_hook(common.make_msg(0, 0x4F0, 8, bytes(payload)))
+    self.safety.safety_rx_hook(common.make_msg(2, 0x4F0, 8, bytes(payload)))
     return payload
 
   @staticmethod
@@ -315,6 +316,23 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
       self._cruise_rx()
     self.assertTrue(self._tx(self._clu1_tx_msg(payload, sw_state=2)))
 
+  def test_cruise_copies_each_cluster_frame_once(self):
+    payload = self._cruise_rx()
+    self.assertTrue(self._tx(self._clu1_tx_msg(payload, sw_state=2)))
+    self._auto_tx_time_us += 10_000
+    self.safety.set_timer(self._auto_tx_time_us)
+    self.assertFalse(self._tx(self._clu1_tx_msg(payload, sw_state=2)))
+    self.assertFalse(self._tx(self._clu1_tx_msg(payload)))
+
+  def test_cruise_copies_cluster_frames_in_order(self):
+    older = self._cruise_rx()
+    newer = self._cruise_rx()
+    self.assertTrue(self._tx(self._clu1_tx_msg(newer, sw_state=2)))
+    self._auto_tx_time_us += 10_000
+    self.safety.set_timer(self._auto_tx_time_us)
+    self.assertFalse(self._tx(self._clu1_tx_msg(older, sw_state=2)))
+    self.assertTrue(self._tx(self._clu1_tx_msg(self._cruise_rx(), sw_state=2)))
+
   def test_cruise_rejects_a_cluster_frame_that_aged_out(self):
     payload = self._cruise_rx()
     for _ in range(9):
@@ -344,6 +362,13 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
                    {'seatbelt_unlatched': True}):
       with self.subTest(**kwargs):
         self.assertFalse(self._cruise_tx(sw_state=2, **kwargs))
+
+  def test_cruise_set_needs_fresh_doors_and_seatbelt(self):
+    self._cruise_rx()
+    for _ in range(13):  # 260 ms without CLU2
+      self._cruise_rx(clu2=False)
+    self.assertFalse(self._tx(self._clu1_tx_msg(self._cruise_rx(clu2=False), sw_state=2)))
+    self.assertTrue(self._tx(self._clu1_tx_msg(self._cruise_rx(clu2=False), sw_state=4)))
 
   def test_cruise_set_blocked_outside_speed_range(self):
     for speed_ms in (9.0, 37.0):
@@ -401,7 +426,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     return common.make_msg(0, 0x260, 8, bytes(8))
 
   def _pcm_status_msg(self, enable):
-    return common.make_msg(0, 0x4F0, 8, bytes(8))
+    return common.make_msg(2, 0x4F0, 8, bytes(8))
 
   def test_prev_gas(self):
     pass
@@ -437,22 +462,20 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
 
   # ── Prerequisite setup helpers ────────────────────────────────────────────
 
-  def _set_prereqs_normal(self):
-    """Send one valid frame for every required message on both buses."""
-    # Vehicle bus
-    self.safety.safety_rx_hook(self._vsm1_vehicle_msg())
-    self.safety.safety_rx_hook(self._tcs1_msg())
-    self.safety.safety_rx_hook(self._tcs5_msg())
-    self.safety.safety_rx_hook(self._esp2_msg())
-    self.safety.safety_rx_hook(self._whl_pul_msg())
-    self.safety.safety_rx_hook(self._clu1_msg())
-    self.safety.safety_rx_hook(self._clu2_msg())
-    self.safety.safety_rx_hook(self._tcu1_msg())
-    self.safety.safety_rx_hook(self._tcu2_msg())
-    # EPS bus
-    self.safety.safety_rx_hook(self._vsm2_msg(torque=-self._last_driver_torque))
-    self.safety.safety_rx_hook(self._sas1_msg())
-    self.safety.safety_rx_hook(self._mdps1_msg())
+  def _prereq_msgs(self):
+    """Every required message by name: vehicle bus, then the EPS bus it shares with the cluster."""
+    return (
+      ("VSM1", self._vsm1_vehicle_msg), ("TCS1", self._tcs1_msg), ("TCS5", self._tcs5_msg), ("ESP2", self._esp2_msg),
+      ("WHL_PUL", self._whl_pul_msg), ("TCU1", self._tcu1_msg), ("TCU2", self._tcu2_msg),
+      ("VSM2", lambda: self._vsm2_msg(torque=-self._last_driver_torque)), ("SAS1", self._sas1_msg),
+      ("MDPS1", self._mdps1_msg), ("CLU1", self._clu1_msg), ("CLU2", self._clu2_msg),
+    )
+
+  def _set_prereqs_normal(self, skip=None):
+    """Send one valid frame for every required message on both buses, except `skip`."""
+    for name, msg in self._prereq_msgs():
+      if name != skip:
+        self.safety.safety_rx_hook(msg())
 
   def _set_prereqs_normal_at(self, t):
     self.safety.set_timer(t)
@@ -484,7 +507,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     """Controls must not re-enable until 100ms after last blocking condition clears.
 
     _set_prereqs_normal() refreshes messages in order; until CLU2 is refreshed
-    (7th msg), door_open is still observed each rx_hook, bumping block_last_time
+    (last msg), door_open is still observed each rx_hook, bumping block_last_time
     to T_clear.  Re-enable requires a second call at T_clear + 100_000.
     """
     self.safety.set_timer(0)
@@ -505,7 +528,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     """Controls must not re-enable until 100ms after last blocking condition.
 
     Calling _set_prereqs_normal() at T_clear bumps block_last_time to T_clear
-    (msgs 1-6 still see door_open before CLU2 is refreshed).  A second call at
+    (the msgs before CLU2 still see door_open).  A second call at
     T_clear + 100_000 finds all msgs fresh and stabilized → re-enables.
     """
     self.safety.set_timer(0)
@@ -853,49 +876,35 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
     self.assertTrue(self.safety.get_controls_allowed())
 
-  def test_stale_mdps1_blocks_tx(self):
-    self.safety.set_controls_allowed(True)
-    self._set_prev_torque(0)
-    self.safety.set_timer(0)
-    self._set_prereqs_normal()
-    # Refresh all except MDPS1
-    self.safety.set_timer(250_000)
-    self.safety.safety_rx_hook(self._vsm1_vehicle_msg())
-    self.safety.safety_rx_hook(self._tcs1_msg())
-    self.safety.safety_rx_hook(self._tcs5_msg())
-    self.safety.safety_rx_hook(self._esp2_msg())
-    self.safety.safety_rx_hook(self._whl_pul_msg())
-    self.safety.safety_rx_hook(self._clu1_msg())
-    self.safety.safety_rx_hook(self._clu2_msg())
-    self.safety.safety_rx_hook(self._tcu1_msg())
-    self.safety.safety_rx_hook(self._tcu2_msg())
-    self.safety.safety_rx_hook(self._vsm2_msg())
-    self.safety.safety_rx_hook(self._sas1_msg())
-    self.safety.set_timer(250_001)
-    self._refresh_prereqs_on_tx = False
-    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
+  def test_each_stale_prerequisite_blocks_tx(self):
+    """A prerequisite that alone stops arriving disengages once it is stale, while the rest stays fresh."""
+    for name, _ in self._prereq_msgs():
+      stale_us = 250_000 if name in ("CLU2", "MDPS1") else 100_000
+      with self.subTest(msg=name):
+        self.setUp()
+        self._set_prereqs_normal_and_stabilized()
+        last = t = self._auto_tx_time_us
+        while t - last <= stale_us:
+          self.assertTrue(self.safety.get_controls_allowed(), f"disengaged {t - last} us after the last {name}")
+          t += 10_000
+          self.safety.set_timer(t)
+          self._set_prereqs_normal(skip=name)
+        self.assertFalse(self.safety.get_controls_allowed())
+        self._refresh_prereqs_on_tx = False
+        self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
 
-  def test_stale_clu2_blocks_tx(self):
-    self.safety.set_controls_allowed(True)
-    self._set_prev_torque(0)
-    self.safety.set_timer(0)
-    self._set_prereqs_normal()
-    # Refresh all except CLU2.
-    self.safety.set_timer(250_000)
-    self.safety.safety_rx_hook(self._vsm1_vehicle_msg())
-    self.safety.safety_rx_hook(self._tcs1_msg())
-    self.safety.safety_rx_hook(self._tcs5_msg())
-    self.safety.safety_rx_hook(self._esp2_msg())
-    self.safety.safety_rx_hook(self._whl_pul_msg())
-    self.safety.safety_rx_hook(self._clu1_msg())
-    self.safety.safety_rx_hook(self._tcu1_msg())
-    self.safety.safety_rx_hook(self._tcu2_msg())
-    self.safety.safety_rx_hook(self._vsm2_msg())
-    self.safety.safety_rx_hook(self._sas1_msg())
-    self.safety.safety_rx_hook(self._mdps1_msg())
-    self.safety.set_timer(250_001)
-    self._refresh_prereqs_on_tx = False
-    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
+  def test_stuck_cluster_counter_blocks_tx(self):
+    for name in ("CLU1", "CLU2"):
+      with self.subTest(msg=name):
+        self.setUp()
+        self._set_prereqs_normal_and_stabilized()
+        msg = self._clu1_msg if name == "CLU1" else self._clu2_msg
+        for _ in range(common.MAX_WRONG_COUNTERS):
+          self.safety.safety_rx_hook(msg(cnt=0))
+        self._set_prereqs_normal(skip=name)
+        self.assertFalse(self.safety.get_controls_allowed())
+        self._refresh_prereqs_on_tx = False
+        self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
 
   def test_stale_then_normal_reenables_controls(self):
     self.safety.set_controls_allowed(True)
@@ -962,8 +971,42 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.assertEqual(-1, fwd_before_rx)
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
 
+  def test_clu1_fwd_allowed_before_any_openpilot_press(self):
+    self._cruise_rx()
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+
+  def test_clu1_fwd_blocked_while_openpilot_presses(self):
+    """While openpilot presses, the powertrain hears only openpilot's CLU1."""
+    self.assertTrue(self._cruise_tx(sw_state=2))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x690))
+
+  def test_clu1_fwd_resumes_50ms_after_openpilot_goes_quiet(self):
+    self.assertTrue(self._cruise_tx(sw_main=1))
+    self.safety.set_timer(self._auto_tx_time_us + 50_000)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
+    self.safety.set_timer(self._auto_tx_time_us + 50_001)
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+    # stays released until openpilot copies again, even when the timer wraps back into the window
+    self.safety.set_timer(self._auto_tx_time_us + 50_000)
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+
+  def test_rejected_clu1_does_not_hold_back_the_cluster(self):
+    self.assertFalse(self._cruise_tx(sw_state=1))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+
+  def test_capped_press_hands_the_powertrain_back_to_the_cluster(self):
+    for _ in range(100):  # 2 s at 20 ms
+      self._cruise_tx(sw_state=2)
+    last_accepted = self._auto_tx_time_us
+    self.assertFalse(self._cruise_tx(sw_state=2))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
+    while self._auto_tx_time_us <= last_accepted + 50_000:
+      self.assertFalse(self._cruise_tx(sw_state=2))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+
   def test_fwd_hook(self):
-    """Non-VSM1 messages on both buses must be forwarded normally."""
+    """Until openpilot sends anything, every message but the MDPS's VSM1 is forwarded."""
     for bus in range(3):
       for addr in self.SCANNED_ADDRS:
         if bus == 0 and addr == 0x164:
@@ -973,6 +1016,33 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
           fwd_bus = -1
         self.assertEqual(fwd_bus, self.safety.safety_fwd_hook(bus, addr),
                          f"{addr=:#x} from {bus=} expected fwd to {fwd_bus=}")
+
+  # ── Cluster frame source ──────────────────────────────────────────────────
+
+  def test_cluster_frames_on_the_vehicle_bus_are_ignored(self):
+    self._set_prereqs_normal_and_stabilized()
+    self.safety.safety_rx_hook(self._clu2_msg(door_open=True, seatbelt_unlatched=True, bus=0))
+    self.safety.safety_rx_hook(self._clu1_msg(parking_brake=True, bus=0))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.safety_rx_hook(self._clu2_msg(door_open=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_controls_need_the_cluster_on_the_eps_bus(self):
+    for t in (0, 100_000, 200_000):
+      self.safety.set_timer(t)
+      for msg in (self._vsm1_vehicle_msg(), self._tcs1_msg(), self._tcs5_msg(), self._esp2_msg(), self._whl_pul_msg(),
+                  self._tcu1_msg(), self._tcu2_msg(), self._vsm2_msg(), self._sas1_msg(), self._mdps1_msg(),
+                  self._clu1_msg(bus=0), self._clu2_msg(bus=0)):
+        self.safety.safety_rx_hook(msg)
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_cruise_copies_only_frames_from_the_cluster(self):
+    payload = self._cruise_rx()
+    stray = bytearray(payload)
+    stray[5] ^= 0xFF
+    self.safety.safety_rx_hook(common.make_msg(0, 0x4F0, 8, bytes(stray)))
+    self.assertFalse(self._tx(self._clu1_tx_msg(stray, sw_state=2)))
+    self.assertTrue(self._tx(self._clu1_tx_msg(payload, sw_state=2)))
 
   # ── Driver torque measurement source ─────────────────────────────────────
 

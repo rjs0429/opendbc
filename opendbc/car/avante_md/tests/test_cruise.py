@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 import unittest
 
-from opendbc.car.avante_md.avantecan import CLU1, CLU1_SW_SET, create_clu1
+from opendbc.car.avante_md.avantecan import CLU1, CLU1_SW_NONE, CLU1_SW_SET, Clu1Copier, create_clu1
 from opendbc.car.avante_md.carstate import EcoLongPress
-from opendbc.car.avante_md.cruise import CruiseState, CruiseStateMachine
+from opendbc.car.avante_md.cruise import ButtonRequest, CruiseState, CruiseStateMachine
 from opendbc.car.avante_md.values import CanBus, CruiseParams
 
 FRAME = 10_000_000
+CLUSTER_FRAME = 20_000_000
+# The ECM hears every release copy openpilot sends and at least one more released frame before the next press.
+RELEASE_FLOOR = (Clu1Copier.RELEASE_COPIES + 1) * CLUSTER_FRAME
 LAMP_LATENCY = 100_000_000
 MAIN_FAULT_BUDGET = CruiseParams.MAX_PRESS_ATTEMPTS * (CruiseParams.MAIN_PRESS_NANOS +
                                                        CruiseParams.MAIN_SETTLE_NANOS + 2 * FRAME)
@@ -315,6 +318,73 @@ class TestCruiseStateMachine(unittest.TestCase):
     sim.step(long_press=True)
     sim.run(3 * FRAME)
     self.assertEqual(CruiseState.PRESS_MAIN_ON, sim.step(long_press=True))
+
+  def test_next_press_waits_for_the_release_to_be_heard(self):
+    sim = Sim()
+    sim.run(FRAME)
+    sim.step(long_press=True)
+    sim.step(long_press=True)  # asks for off while MAIN is still being pressed on
+
+    released = pressed_again = None
+    while pressed_again is None and sim.now < 5 * LAMP_LATENCY:
+      was_pressing = sim.sm.transmitting
+      sim.step()
+      if was_pressing and not sim.sm.transmitting:
+        released = sim.now
+      elif released is not None and sim.sm.transmitting:
+        pressed_again = sim.now
+
+    self.assertIsNotNone(pressed_again)
+    self.assertEqual(CruiseState.PRESS_MAIN_OFF, sim.sm.state)
+    self.assertGreaterEqual(pressed_again - released, RELEASE_FLOOR)
+    sim.run(5 * LAMP_LATENCY)
+    self.assertFalse(sim.ecm.main)
+
+  def test_tap_after_an_interrupted_tap_waits_for_the_release(self):
+    sm = CruiseStateMachine()
+    now = FRAME
+
+    def update(precond=True, request=ButtonRequest.NONE):
+      sm.update(now, False, True, True, True, 80., precond, True, request=request)
+
+    update()
+    self.assertEqual(CruiseState.ACTIVE, sm.state)
+    now += FRAME
+    update(request=ButtonRequest.DECEL)
+    self.assertEqual(CLU1_SW_SET, sm.sw_state)
+    now += FRAME
+    update(precond=False)  # a one-frame precondition blip cuts the tap short
+    released = now
+    pressed = None
+    while pressed is None and now - released < 50 * FRAME:
+      now += FRAME
+      update(request=ButtonRequest.DECEL)
+      if sm.transmitting:
+        pressed = now
+    self.assertIsNotNone(pressed)
+    self.assertGreaterEqual(pressed - released, RELEASE_FLOOR)
+
+
+class TestClu1Copier(unittest.TestCase):
+  GENUINE = bytes([0x00, 0x78, 0x3B, 0x46, 0x5A, 0x11, 0x22, 0x33])
+
+  def test_idle_sends_nothing(self):
+    self.assertIsNone(Clu1Copier().update(self.GENUINE, 1, CLU1_SW_NONE, 0))
+
+  def test_each_cluster_frame_is_copied_once_while_pressed(self):
+    copier = Clu1Copier()
+    self.assertEqual(CLU1_SW_SET, copier.update(self.GENUINE, 1, CLU1_SW_SET, 0).dat[0] & 0x07)
+    self.assertIsNone(copier.update(self.GENUINE, 1, CLU1_SW_SET, 0))
+    self.assertIsNotNone(copier.update(self.GENUINE, 2, CLU1_SW_SET, 0))
+
+  def test_release_is_copied_then_the_cluster_takes_over(self):
+    copier = Clu1Copier()
+    copier.update(self.GENUINE, 1, 0, 1)
+    sent = [copier.update(self.GENUINE, n, CLU1_SW_NONE, 0) for n in range(2, 7)]
+    released = [m for m in sent if m is not None]
+    self.assertEqual(Clu1Copier.RELEASE_COPIES, len(released))
+    self.assertEqual(sent[:len(released)], released)
+    self.assertTrue(all(m.dat == self.GENUINE for m in released))
 
 
 class TestCreateClu1(unittest.TestCase):
