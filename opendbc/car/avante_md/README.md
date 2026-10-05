@@ -60,6 +60,7 @@ read what upstream changed in `car/hyundai/`, `car/interfaces.py`, `car/structs.
 |---|---|
 | `test_registration.py` | safety number matches between capnp and C, unused upstream, accepted by panda |
 | `test_safety_agreement.py` | the port and panda safety agree on gear, doors, seatbelt, parking brake, MDPS faults, SAS state and the cruise main lamp |
+| `test_steer_contract.py` | panda safety passes every VSM1 copy the car controller sends, also while the driver turns against full torque |
 | `test_tx_contract.py` | panda safety passes every CLU1 copy the cruise buttons produce in the follow scenarios and while a prerequisite is lost, with messages fed every control frame and at the bus rates measured on the car in both cluster phases, and the powertrain hears each cluster frame once after the relay starts and every release before the next press |
 
 ## Known issue

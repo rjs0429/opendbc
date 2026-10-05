@@ -61,10 +61,12 @@
 #define AVANTE_MD_SET_MAX_SPEED  36111
 
 // ── Steering torque safety limits (0.01 Nm units) ────────────────────────────
-// max 8.0 Nm, rate_up 8.0 Nm, rate_down 8.0 Nm, rt_delta 8.0 Nm, allowance 2.0 Nm
+// max 8.0 Nm, rate_up 8.0 Nm, rate_down 0.2 Nm, rt_delta 8.0 Nm, allowance 2.0 Nm
+// Past the driver limit the torque must come down by at least rate_down a frame, so rate_down must not exceed the car
+// controller's STEER_DELTA_DOWN.
 #define AVANTE_MD_MAX_STEER_TORQUE  800
 #define AVANTE_MD_MAX_RATE_UP       800
-#define AVANTE_MD_MAX_RATE_DOWN     800
+#define AVANTE_MD_MAX_RATE_DOWN     20
 #define AVANTE_MD_MAX_RT_DELTA      800
 #define AVANTE_MD_DRIVER_ALLOWANCE  200
 

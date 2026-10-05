@@ -26,7 +26,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
   FWD_BLACKLISTED_ADDRS = {2: [0x164, 0x260]}
 
   MAX_RATE_UP = 800
-  MAX_RATE_DOWN = 800
+  MAX_RATE_DOWN = 20
   MAX_TORQUE_LOOKUP = [0], [800]
   MAX_RT_DELTA = 800
   DRIVER_TORQUE_ALLOWANCE = 200
