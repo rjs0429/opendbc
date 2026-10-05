@@ -1246,6 +1246,15 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
       if t >= (1 << 32) - 20_000:
         self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)), f"rejected {t - (1 << 32)} us after the wrap")
 
+  def test_a_quiet_prerequisite_stays_stale_when_the_timer_wraps(self):
+    self._set_prereqs_normal_and_stabilized(0)
+    self.safety.set_timer(400_000)
+    self._set_prereqs_normal(skip="MDPS1")
+    for t in range(110_000, 360_000, 10_000):  # 2^32 us on, the last MDPS1 frame looks recent again
+      self.safety.set_timer(t)
+      self._set_prereqs_normal(skip="MDPS1")
+      self.assertFalse(self.safety.get_controls_allowed(), f"allowed at {t} us")
+
   def test_stale_then_normal_reenables_controls(self):
     self.safety.set_controls_allowed(True)
     self.safety.set_timer(0)

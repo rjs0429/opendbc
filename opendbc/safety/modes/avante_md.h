@@ -166,6 +166,29 @@ static bool avante_md_rx_state_stale(const AvanteMdRxState *state, uint32_t now,
          (safety_get_ts_elapsed(now, state->last_time) > stale_us);
 }
 
+// A message quiet for longer than the longest freshness limit counts as unheard until its next frame.
+static void avante_md_rx_state_expire(AvanteMdRxState *state, uint32_t now) {
+  if (state->seen && (safety_get_ts_elapsed(now, state->last_time) > AVANTE_MD_STALE_10HZ_US)) {
+    state->seen = false;
+  }
+}
+
+static void avante_md_expire_rx_states(uint32_t now) {
+  avante_md_rx_state_expire(&avante_md_tcs1_state, now);
+  avante_md_rx_state_expire(&avante_md_vsm1_state, now);
+  avante_md_rx_state_expire(&avante_md_tcs5_state, now);
+  avante_md_rx_state_expire(&avante_md_esp2_state, now);
+  avante_md_rx_state_expire(&avante_md_whl_pul_state, now);
+  avante_md_rx_state_expire(&avante_md_clu1_state, now);
+  avante_md_rx_state_expire(&avante_md_clu2_state, now);
+  avante_md_rx_state_expire(&avante_md_tcu1_state, now);
+  avante_md_rx_state_expire(&avante_md_tcu2_state, now);
+  avante_md_rx_state_expire(&avante_md_vsm2_state, now);
+  avante_md_rx_state_expire(&avante_md_sas1_state, now);
+  avante_md_rx_state_expire(&avante_md_mdps1_state, now);
+  avante_md_rx_state_expire(&avante_md_ems6_state, now);
+}
+
 // ── Relay helpers ─────────────────────────────────────────────────────────────
 
 static void avante_md_relay_reset(AvanteMdRelay *relay) {
@@ -495,6 +518,8 @@ static void avante_md_disengage_controls(void) {
 // Returns true only when both ready and stabilized.
 static bool avante_md_control_prereqs_normal(void) {
   uint32_t now    = microsecond_timer_get();
+  avante_md_expire_rx_states(now);
+
   bool     joined = avante_md_buses_joined(now);
   bool     ready  = !joined                           &&
                     avante_md_main_bus_ready(now)     &&
