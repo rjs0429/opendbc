@@ -434,6 +434,23 @@ class TestCruiseStateMachine(unittest.TestCase):
     sim.run(5 * LAMP_LATENCY)
     self.assertFalse(sim.ecm.main)
 
+  def test_tap_cut_by_quiet_lamps_still_reaches_the_estimator(self):
+    sm = CruiseStateMachine()
+    now = FRAME
+    sm.update(now, False, True, True, True, 80., True, True)
+    while now < FRAME + CruiseParams.PRECOND_STABLE_NANOS:
+      now += FRAME
+      sm.update(now, False, True, True, True, 80., True, True)
+    now += FRAME
+    sm.update(now, False, True, True, True, 80., True, True, request=ButtonRequest.DECEL)
+    self.assertEqual(CruiseState.TAP, sm.state)
+    self.assertIsNone(sm.tap_event)
+    now += FRAME
+    sm.update(now, False, False, True, True, 80., True, True)
+    self.assertEqual(CruiseState.INIT, sm.state)
+    self.assertEqual(-1, sm.tap_event)
+    self.assertFalse(sm.buttons_pressed)
+
   def test_tap_after_an_interrupted_tap_waits_for_the_release(self):
     sm = CruiseStateMachine()
     now = FRAME

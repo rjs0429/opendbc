@@ -26,42 +26,43 @@ AVANTE_MD_DBC = "hyundai_avante_2012"
 class CruiseParams:
   """Stock cruise control driven by ECO switch long press.
 
-  Button semantics measured on the car: CruiseSwMain 0->1 is a latch toggle, SwState 2 is SET,
-  and holding SET after engagement is a deceleration request, so every press is lamp-closed-loop
-  with a hard cap.
+  Button semantics measured on the car: CruiseSwMain 0->1 is a latch toggle, and SwState 2 is SET. The ECM acts
+  while a button is held, and the manual has SET held after engagement coast the car, so every press is
+  lamp-closed-loop with a hard cap.
   """
   # ECO switch hold that toggles cruise. Must exceed MomentaryButtonDoubleClick.DOUBLE_CLICK_INTERVAL
   # so a cruise hold can never also read as the lateral-control double click.
   HOLD_NANOS = 2_500_000_000
 
-  # Every press is a tap that is released as soon as its lamp answers, then a settle window before
-  # the next attempt. MAIN settles longest: it is an edge toggle, so tapping again while its lamp is
-  # still catching up would toggle it straight back off.
-  MAIN_PRESS_NANOS = 1_500_000_000
+  # Every press is released as soon as its lamp answers, then a settle window before the next attempt. The ECM
+  # hears each pressed frame, so an unanswered press means it refused. MAIN settles longest: it is an edge toggle, so
+  # tapping again while its lamp is still catching up would toggle it straight back off.
+  MAIN_PRESS_NANOS = 500_000_000
   MAIN_SETTLE_NANOS = 1_000_000_000
-  # SET stays shorter: holding it once cruise engages is a deceleration request.
-  SET_PRESS_NANOS = 800_000_000
+  # SET stays shorter: by the manual, holding it once cruise engages coasts the car.
+  SET_PRESS_NANOS = 400_000_000
   SET_SETTLE_NANOS = 600_000_000
   GAP_NANOS = 300_000_000
   # A press starts this long after the previous one, so the ECM hears the buttons released for several frames in
   # between.
   RELEASE_NANOS = 100_000_000
-  MAX_PRESS_ATTEMPTS = 6
+  MAX_PRESS_ATTEMPTS = 3
 
-  SET_SPEED_MIN_KPH = 40.
+  # The ECM refuses SET below its own minimum, which sits above 40 on the cluster.
+  SET_SPEED_MIN_KPH = 44.
   SET_SPEED_MAX_KPH = 120.
   SET_READY_DWELL_NANOS = 200_000_000
   SET_READY_TIMEOUT_NANOS = 60_000_000_000
 
-  # RES and SET- change the set speed by one step per tap and accelerate or coast while held, so
-  # they are short open-loop taps. CANCEL only lowers output, so it may be held until its lamp answers.
-  TAP_NANOS = 300_000_000
-  TAP_GAP_NANOS = 500_000_000
-  CANCEL_PRESS_NANOS = 500_000_000
-  CANCEL_SETTLE_NANOS = 600_000_000
-  CANCEL_MAX_ATTEMPTS = 3
-  # CANCEL is not proven on this ECM. A coast whose CANCEL goes unanswered falls back to MAIN OFF; only
-  # repeated, separate failures stop trying CANCEL, and then only for a while.
+  # SET- lowers the set speed one step as soon as the ECM recognizes the press, and by the manual coasts while held, so
+  # it is a short open-loop tap. CANCEL only lowers output, so it may be held until its lamp answers.
+  TAP_NANOS = 200_000_000
+  TAP_GAP_NANOS = 200_000_000
+  CANCEL_PRESS_NANOS = 300_000_000
+  CANCEL_SETTLE_NANOS = 300_000_000
+  CANCEL_MAX_ATTEMPTS = 2
+  # A coast whose CANCEL goes unanswered falls back to MAIN OFF; only repeated, separate failures stop trying CANCEL,
+  # and then only for a while.
   CANCEL_FAILED_EPISODES = 3
   CANCEL_EPISODE_SPACING_NANOS = 20_000_000_000
   CANCEL_RETRY_NANOS = 300_000_000_000
@@ -93,10 +94,8 @@ class FollowParams:
   # The ECM keeps its set speed at or above its own minimum, which sits above MIN_SPEED_KPH on the cluster.
   TAP_DOWN_MIN_KPH = 43.5
   # SET- taps the estimator judged unheard in a row before trimming down pauses.
-  TAP_DOWN_MISS_LIMIT = 3
+  TAP_DOWN_MISS_LIMIT = 2
   TAP_DOWN_PAUSE_NANOS = 30_000_000_000
-  # A tap the engine did not answer is pressed again at once, this many times in a row.
-  QUICK_RETRY_LIMIT = 2
   # A tap is normally held back until the estimator has resolved the previous one, which costs several
   # seconds. An error this many steps wide is too far off to wait, and is closed by a burst of up to
   # PENDING_BURST_TAPS taps that the estimator then resolves together.
@@ -143,8 +142,9 @@ class FollowParams:
 
 
 class SetSpeedParams:
-  PRIOR_ONE_STEP = 0.75
-  PRIOR_MISSED = 0.24
+  # The ECM hears every pressed copy, so a tap it misses is rare and silence alone does not settle that it did.
+  PRIOR_ONE_STEP = 0.94
+  PRIOR_MISSED = 0.05
   PRIOR_TWO_STEPS = 0.01
   OBS_SIGMA_KPH = 0.45
   CONFIRM_PROB = 0.9
@@ -178,6 +178,10 @@ class TapResponseParams:
   # The demand needs room to move: it saturates near the top and cannot drop below closed throttle.
   RISE_CEILING_PCT = 40.
   DROP_FLOOR_PCT = 8.
+  # A tap leaves the demand low and still settling for a while, so silence counts only from above this floor and this
+  # long after the previous tap.
+  SILENT_FLOOR_PCT = 15.
+  QUIET_AFTER_TAP_NANOS = 4_000_000_000
   # Likelihoods of an answer, and of silence, from a tap the ECM took and from one it missed.
   P_ANSWER_HEARD = 0.9
   P_ANSWER_MISSED = 0.1

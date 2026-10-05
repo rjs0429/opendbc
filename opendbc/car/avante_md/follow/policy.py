@@ -4,7 +4,7 @@ openpilot hands the plan to the car controller as a FollowCommand: the target sp
 acceleration and a request to coast. The ECM set speed is estimated here and the buttons only ever lower it: SET-
 trims it one tap at a time, CANCEL coasts when the lead needs more deceleration than the set speed can give, and SET
 takes the current speed back. Speeding up is the driver's: once the pedal lets the car reach a new speed, CANCEL and
-SET make it the set speed, up to the speed the driver engaged at. A tap the engine did not answer is pressed again at once.
+SET make it the set speed, up to the speed the driver engaged at. A tap the speed shows unheard is pressed again.
 """
 import math
 from dataclasses import dataclass
@@ -57,8 +57,6 @@ class FollowController:
     self._taps_since_commit: list[int] = []
     self._down_misses = 0
     self._down_paused_nanos: int | None = None
-    self._retry = False
-    self._quick_retries = 0
     self._pedal_since: int | None = None
     self._pedal_captured = False
     self._captured_under_pedal = False
@@ -100,8 +98,6 @@ class FollowController:
     heard = self.response.update(now, signals, lamp_set)
     if heard is not None:
       self.estimator.answer(heard)
-      self._retry = not heard and self._quick_retries < P.QUICK_RETRY_LIMIT
-      self._quick_retries = self._quick_retries + 1 if self._retry else 0
     self.estimator.update(now, v_cluster, v_wheel * CV.MS_TO_KPH, self._steady(now, lamp_set, signals))
     self._count_down_misses(now)
 
@@ -127,7 +123,6 @@ class FollowController:
       self.estimator.tap(now, cruise.tap_event)
       self.response.start(now - CruiseParams.TAP_NANOS, cruise.tap_event)
       self._taps_since_commit.append(cruise.tap_event)
-      self._retry = False
 
   def _steady(self, now: int, lamp_set: bool, signals: FollowSignals) -> bool:
     if self.grade_pct <= SetSpeedParams.STEADY_MIN_GRADE_PCT:
@@ -140,8 +135,6 @@ class FollowController:
     self._down_misses = 0
     self._down_paused_nanos = None
     self._taps_since_commit.clear()
-    self._retry = False
-    self._quick_retries = 0
 
   def _count_down_misses(self, now: int) -> None:
     if self._down_paused_nanos is not None and now - self._down_paused_nanos >= P.TAP_DOWN_PAUSE_NANOS:
@@ -211,10 +204,7 @@ class FollowController:
     down = (error <= -P.TARGET_DEADBAND_KPH and v_set - P.TAP_STEP_KPH >= max(P.MIN_SPEED_KPH, P.TAP_DOWN_MIN_KPH) and
             self._down_paused_nanos is None)
     self._down_since = (self._down_since or now) if down else None
-    if not down:
-      self._retry = False
-    hold = 0 if self._retry else P.TARGET_HOLD_NANOS
-    if self._down_since is not None and now - self._down_since >= hold:
+    if self._down_since is not None and now - self._down_since >= P.TARGET_HOLD_NANOS:
       self._down_since = None
       return ButtonRequest.DECEL
     return ButtonRequest.NONE

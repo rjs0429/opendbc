@@ -156,10 +156,12 @@ class TestSetSpeedEstimator(unittest.TestCase):
     self.assertTrue(self.est.resolved)
     self.assertAlmostEqual(80. - STEP, self.est.v_set)
 
-  def test_silence_confirms_a_missed_tap(self):
+  def test_silence_leaves_the_tap_to_the_speed(self):
     self.est.capture(self.now, 80.)
     self.est.tap(self.now, 1)
     self.est.answer(False)
+    self.assertTrue(self.est.pending)
+    self._hold(SetSpeedParams.SETTLE_AFTER_TAP_NANOS + SetSpeedParams.WINDOW_NANOS + FRAME, 80.)
     self.assertTrue(self.est.resolved)
     self.assertEqual(0, self.est.last_commit_steps)
     self.assertAlmostEqual(80., self.est.v_set)
@@ -167,11 +169,12 @@ class TestSetSpeedEstimator(unittest.TestCase):
   def test_answer_counts_only_for_the_latest_tap(self):
     self.est.capture(self.now, 80.)
     self.est.tap(self.now, 1)
+    self.est.answer(False)
     self._hold(SECOND, 80.)
     self.est.tap(self.now, 1)
     self.est.answer(True)
     self.assertTrue(self.est.pending)
-    self.assertAlmostEqual(80. + 2 * STEP, self.est.v_set_likely)
+    self.assertAlmostEqual(80. + STEP, self.est.v_set_likely)
     self._hold(SetSpeedParams.SETTLE_AFTER_TAP_NANOS + SetSpeedParams.WINDOW_NANOS + FRAME, 80. + STEP)
     self.assertTrue(self.est.resolved)
     self.assertAlmostEqual(80. + STEP, self.est.v_set)
@@ -212,6 +215,22 @@ class TestTapResponse(unittest.TestCase):
 
   def test_unmoved_demand_is_silence(self):
     self.assertEqual([False], self._tap(1, 25., 25.5))
+    self.setUp()
+    self.assertEqual([False], self._tap(-1, 25., 24.5))
+
+  def test_demand_near_closed_throttle_answers_but_is_never_silence(self):
+    low = TapResponseParams.SILENT_FLOOR_PCT - 1.
+    self.assertEqual([], self._tap(-1, low, low))
+    self.setUp()
+    self.assertEqual([True], self._tap(-1, low, low - TapResponseParams.ANSWER_PCT - 1.))
+
+  def test_only_an_answer_counts_soon_after_the_previous_tap(self):
+    self.assertEqual([False], self._tap(-1, 25., 25.))
+    for _ in range(2):  # each about 3 s after the one before
+      self.assertEqual([False], self._tap(-1, 25., 25.))
+    self.assertEqual([False, True], self._tap(-1, 25., 25. - TapResponseParams.ANSWER_PCT - 1.))
+    self._feed(TapResponseParams.QUIET_AFTER_TAP_NANOS, 25.)
+    self.assertEqual([False, True, False], self._tap(-1, 25., 25.))
 
   def test_demand_moving_the_other_way_decides_nothing(self):
     self.assertEqual([], self._tap(1, 25., 25. - TapResponseParams.ANSWER_PCT - 1.))
@@ -558,7 +577,7 @@ class TestFollow(unittest.TestCase):
     self.assertLess(sim.now - pressed, TapResponseParams.WINDOW_NANOS + 3 * FRAME)
     self.assertAlmostEqual(80. - STEP, some(sim.follow.v_set_kph))
 
-  def test_silent_tap_is_pressed_again_at_once(self):
+  def test_silent_tap_is_pressed_again_only_once_the_speed_shows_it_unheard(self):
     sim = Sim()
     sim.engage()
     sim.ecm.hear_taps = False
@@ -567,25 +586,11 @@ class TestFollow(unittest.TestCase):
     pressed = sim.now
     self.assertTrue(sim.run_until(lambda: sim.follow.estimator.pending, SECOND))
     sim.ecm.hear_taps = True
-    sim.run_until(lambda: sim.requests.count(ButtonRequest.DECEL) == 2, 5 * SECOND)
+    self.assertTrue(sim.run_until(lambda: sim.requests.count(ButtonRequest.DECEL) == 2, 20 * SECOND))
+    self.assertGreaterEqual(sim.now - pressed, SetSpeedParams.SETTLE_AFTER_TAP_NANOS + SetSpeedParams.WINDOW_NANOS)
+    sim.run(20 * SECOND)
     self.assertEqual(2, sim.requests.count(ButtonRequest.DECEL))
-    self.assertLess(sim.now - pressed, TapResponseParams.WINDOW_NANOS + 3 * FRAME)
-
-  def test_retry_not_taken_at_once_is_dropped(self):
-    sim = Sim()
-    sim.engage()
-    sim.ecm.hear_taps = False
-    sim.plan = FollowPlan(True, 77., -0.1, False)
-    self.assertTrue(sim.run_until(lambda: sim.follow.estimator.pending, 5 * SECOND))
-    sim.plan = FollowPlan(True, 80., 0., False)
-    sim.run(3 * SECOND)
-    sim.ecm.hear_taps = True
-    sim.requests.clear()
-    sim.plan = FollowPlan(True, 77., -0.1, False)
-    sim.run(FollowParams.TARGET_HOLD_NANOS - 2 * FRAME)
-    self.assertNotIn(ButtonRequest.DECEL, sim.requests)
-    sim.run(3 * FRAME)
-    self.assertIn(ButtonRequest.DECEL, sim.requests)
+    self.assertAlmostEqual(80. - STEP, sim.ecm.v_set)
 
   def test_trimming_down_pauses_after_repeated_unheard_taps(self):
     sim = Sim()
@@ -1291,15 +1296,6 @@ class TestFollow(unittest.TestCase):
     sim.plan = FollowPlan(True, 20., 0., False)
     sim.run(5 * SECOND)
     self.assertFalse(sim.cruise.armed)
-
-  def test_quick_retries_are_bounded(self):
-    sim = Sim()
-    sim.engage()
-    sim.ecm.hear_taps = False
-    sim.plan = FollowPlan(True, 77., -0.1, False)
-    self.assertTrue(sim.run_until(lambda: ButtonRequest.DECEL in sim.requests, 5 * SECOND))
-    sim.run((FollowParams.QUICK_RETRY_LIMIT + 1) * (TapResponseParams.WINDOW_NANOS + 3 * FRAME))
-    self.assertEqual(1 + FollowParams.QUICK_RETRY_LIMIT, sim.requests.count(ButtonRequest.DECEL))
 
   def test_speeding_up_is_left_to_the_driver(self):
     sim = Sim()

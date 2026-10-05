@@ -205,10 +205,12 @@ class CruiseStateMachine:
       self._off_due = True
 
     # Without the lamps or a cluster frame to copy nothing can be pressed or confirmed: wait, then sync from the lamps.
-    # A switch-off under way is finished from there.
+    # A switch-off under way is finished from there, and a tap cut short still goes to the estimator.
     if self.state != CruiseState.FAULT and not (lamps_valid and clu1_fresh):
       if self._off_cancel or self._off_requested or (self.state == CruiseState.PRESS_MAIN_OFF and not self.armed):
         self._off_due = True
+      if self.state == CruiseState.TAP and not self._tap_released:
+        self.tap_event = -1
       self._off_cancel = False
       self._goto(CruiseState.INIT, now)
       return

@@ -1,7 +1,7 @@
 """Whether the engine answered a cruise tap, read from its throttle demand in the second after the press.
 
-Silence counts only when the demand was steady before the press. An answer also counts while the demand was
-drifting the other way, which could not have produced it.
+Silence counts only when the demand was steady before the press, with room to show a drop and settled from the
+previous tap. An answer also counts while the demand was drifting the other way, which could not have produced it.
 """
 import statistics
 from collections import deque
@@ -16,7 +16,8 @@ class TapResponse:
     self._press: int | None = None
     self._direction = 0
     self._baseline: float | None = None
-    self._steady = False
+    self._silence_counts = False
+    self._last_press: int | None = None
     self._gear = 0
 
   @property
@@ -28,19 +29,22 @@ class TapResponse:
 
   def start(self, press_nanos: int, direction: int) -> None:
     before = [pv for t, pv in self._history if press_nanos - P.BASELINE_NANOS <= t < press_nanos]
+    settled = self._last_press is None or press_nanos - self._last_press >= P.QUIET_AFTER_TAP_NANOS
+    self._last_press = press_nanos
     self._press = press_nanos
     self._direction = 1 if direction > 0 else -1
     self._baseline = None
-    self._steady = False
+    self._silence_counts = False
     if len(before) < P.BASELINE_MIN_SAMPLES:
       return
     edge = len(before) // 5
     base = statistics.fmean(before[-edge:])
-    self._steady = statistics.pstdev(before) <= P.BASELINE_STD_PCT
+    steady = statistics.pstdev(before) <= P.BASELINE_STD_PCT
     against = self._direction * (base - statistics.fmean(before[:edge])) < 0.
     room = (base <= P.RISE_CEILING_PCT) if direction > 0 else (base >= P.DROP_FLOOR_PCT)
-    if room and (self._steady or against):
+    if room and (steady or against):
       self._baseline = base
+    self._silence_counts = steady and settled and (direction > 0 or base >= P.SILENT_FLOOR_PCT)
 
   def update(self, now: int, signals: FollowSignals, lamp_set: bool) -> bool | None:
     """Returns True or False once the open tap's window has passed with a clear answer or clear silence."""
@@ -64,6 +68,6 @@ class TapResponse:
       return None
     if max(self._direction * d for d in window) >= P.ANSWER_PCT:
       return True
-    if self._steady and max(abs(d) for d in window) < P.SILENT_PCT:
+    if self._silence_counts and max(abs(d) for d in window) < P.SILENT_PCT:
       return False
     return None
