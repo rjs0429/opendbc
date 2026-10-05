@@ -11,6 +11,7 @@
 #define AVANTE_MD_VSM2    0x165U
 #define AVANTE_MD_TCS5    0x1F1U
 #define AVANTE_MD_ESP2    0x220U
+#define AVANTE_MD_EMS6    0x260U
 #define AVANTE_MD_SAS1    0x2B0U
 #define AVANTE_MD_TCU1    0x43FU
 #define AVANTE_MD_TCU2    0x440U
@@ -20,10 +21,9 @@
 #define AVANTE_MD_CLU2    0x690U
 
 // ── Bus IDs ──────────────────────────────────────────────────────────────────
-// The harness keeps the MDPS and the cluster on bus 2, apart from the rest of the car.
-#define AVANTE_MD_VEHICLE_BUS 0U
-#define AVANTE_MD_EPS_BUS     2U
-#define AVANTE_MD_CLUSTER_BUS 2U
+// The harness splits a sub bus off the car's C-CAN, and panda relays between it and the main bus.
+#define AVANTE_MD_MAIN_BUS 0U
+#define AVANTE_MD_SUB_BUS  2U
 
 // ── Timing thresholds (microseconds) ─────────────────────────────────────────
 #define AVANTE_MD_STALE_FAST_US     100000U
@@ -33,10 +33,11 @@
 #define AVANTE_MD_CLU1_RX_RECENT_US 25000U
 #define AVANTE_MD_CLU1_PRESS_MAX_US 2000000U
 #define AVANTE_MD_CLU1_MUTE_US      1000000U
-#define AVANTE_MD_CLU1_RELEASE_US   100000U
-#define AVANTE_MD_OP_VSM1_RECENT_US 30000U
+#define AVANTE_MD_CLU1_RELEASE_US   60000U
+#define AVANTE_MD_OP_VSM1_RECENT_US 40000U
 #define AVANTE_MD_OP_CLU1_RECENT_US 50000U
 #define AVANTE_MD_STABILIZE_US      100000U
+#define AVANTE_MD_JOINED_US         50000U
 
 // ── Signal value constants ────────────────────────────────────────────────────
 #define AVANTE_MD_VALID_SAS_STAT 7U
@@ -48,8 +49,9 @@
 #define AVANTE_MD_DRIVER_TORQUE_SIGN (-1)
 
 // ── Cruise switch injection limits ───────────────────────────────────────────
-// CANCEL only lowers engine output and is always allowed. SET engages at the current speed or lowers the
-// set speed. RES would raise it and is never allowed.
+// Switching the cruise off needs no prerequisites: CANCEL, and MAIN pressed while the ECM shows the cruise main on. SET
+// (engage, or lower the set speed) and MAIN switching the cruise on need the same prerequisites as steering. RES would
+// raise the set speed and is never allowed.
 #define AVANTE_MD_CLU1_SW_MASK   0x07U
 #define AVANTE_MD_CLU1_SW_SET    2U
 #define AVANTE_MD_CLU1_SW_CANCEL 4U
@@ -84,6 +86,7 @@ static AvanteMdRxState avante_md_tcu2_state    = {false, 0U};
 static AvanteMdRxState avante_md_vsm2_state    = {false, 0U};
 static AvanteMdRxState avante_md_sas1_state    = {false, 0U};
 static AvanteMdRxState avante_md_mdps1_state   = {false, 0U};
+static AvanteMdRxState avante_md_ems6_state    = {false, 0U};
 
 // ── Derived vehicle state flags ───────────────────────────────────────────────
 static bool avante_md_vsm1_normal          = false;
@@ -94,33 +97,50 @@ static bool avante_md_tcu2_drive           = false;
 static bool avante_md_doors_closed         = false;
 static bool avante_md_seatbelt_latched     = false;
 static bool avante_md_parking_brake_off    = false;
+static bool avante_md_cruise_main_lamp     = false;
 
-// ── Openpilot VSM1 TX tracking ────────────────────────────────────────────────
-static bool     avante_md_vsm1_tx_seen      = false;
-static uint32_t avante_md_vsm1_tx_last_time = 0U;
+// ── Relayed messages ─────────────────────────────────────────────────────────
+// openpilot replaces VSM1 and CLU1 with one copy of each stock frame, in order, changing only its own bits; copies lag
+// behind, so each is matched against the last few frames. The stock frame is held back while the copies keep coming
+// (VSM1's only under the prerequisites), so the first copy of a hold may repeat a frame already forwarded.
+#define AVANTE_MD_RELAY_HISTORY 8U
+
+typedef struct {
+  uint8_t  frames[AVANTE_MD_RELAY_HISTORY][8];
+  uint32_t seqs[AVANTE_MD_RELAY_HISTORY];
+  uint8_t  len;
+  uint8_t  idx;
+  uint32_t rx_seq;
+  uint32_t copied_seq;
+  bool     tx_seen;
+  uint32_t tx_last_time;
+  bool     holding;
+} AvanteMdRelay;
+
+static AvanteMdRelay avante_md_vsm1_relay;
+static AvanteMdRelay avante_md_clu1_relay;
+
 static bool     avante_md_steer_req_violation_latched = false;
 
-// ── CLU1 cruise switch TX tracking ───────────────────────────────────────────
-// openpilot copies a CLU1 it received, and by the time that copy comes back the cluster has sent
-// newer frames, so a TX is matched against a short history rather than the newest frame alone.
-#define AVANTE_MD_CLU1_HISTORY 8U
-static uint8_t  avante_md_clu1_hist[AVANTE_MD_CLU1_HISTORY][8];
-static uint32_t avante_md_clu1_hist_seq[AVANTE_MD_CLU1_HISTORY];
-static uint8_t  avante_md_clu1_hist_len       = 0U;
-static uint8_t  avante_md_clu1_hist_idx       = 0U;
-static uint32_t avante_md_clu1_rx_seq         = 0U;
-static uint32_t avante_md_clu1_copied_seq     = 0U;
-static bool     avante_md_clu1_holding        = false;
-static bool     avante_md_clu1_tx_seen        = false;
-static uint32_t avante_md_clu1_tx_last_time   = 0U;
-static bool     avante_md_clu1_pressing       = false;
-static uint32_t avante_md_clu1_press_start    = 0U;
-static bool     avante_md_clu1_muted          = false;
-static uint32_t avante_md_clu1_mute_start     = 0U;
+// ── CLU1 cruise switch press tracking ────────────────────────────────────────
+static bool     avante_md_clu1_pressing          = false;
+static uint32_t avante_md_clu1_press_start       = 0U;
+static uint32_t avante_md_clu1_pressed_last_time = 0U;
+static bool     avante_md_clu1_muted             = false;
+static uint32_t avante_md_clu1_mute_start        = 0U;
+static bool     avante_md_clu1_main_sent         = false;
+// The MAIN the ECM now hears began while the ECM showed the cruise main on, so it switches the cruise off.
+static bool     avante_md_clu1_main_off          = false;
 
 // ── TX-block stabilization tracking ──────────────────────────────────────────
 static bool     avante_md_block_seen      = false;
 static uint32_t avante_md_block_last_time = 0U;
+
+// ── Joined buses ─────────────────────────────────────────────────────────────
+// Only the ESC sends VSM1 and only the ECM sends EMS6, both on the main bus, so either one heard on the sub bus means
+// the harness joined the buses. The ECM keeps sending while the ESC is down.
+static bool     avante_md_joined           = false;
+static uint32_t avante_md_joined_last_time = 0U;
 
 // ── RX state helpers ──────────────────────────────────────────────────────────
 
@@ -137,6 +157,78 @@ static void avante_md_update_rx_state(AvanteMdRxState *state, uint32_t now) {
 static bool avante_md_rx_state_stale(const AvanteMdRxState *state, uint32_t now, uint32_t stale_us) {
   return !state->seen ||
          (safety_get_ts_elapsed(now, state->last_time) > stale_us);
+}
+
+// ── Relay helpers ─────────────────────────────────────────────────────────────
+
+static void avante_md_relay_reset(AvanteMdRelay *relay) {
+  for (uint8_t i = 0U; i < AVANTE_MD_RELAY_HISTORY; i++) {
+    for (uint8_t j = 0U; j < 8U; j++) {
+      relay->frames[i][j] = 0U;
+    }
+    relay->seqs[i] = 0U;
+  }
+  relay->len          = 0U;
+  relay->idx          = 0U;
+  relay->rx_seq       = 0U;
+  relay->copied_seq   = 0U;
+  relay->tx_seen      = false;
+  relay->tx_last_time = 0U;
+  relay->holding      = false;
+}
+
+static void avante_md_relay_rx(AvanteMdRelay *relay, const CANPacket_t *msg) {
+  relay->rx_seq++;
+  for (uint8_t i = 0U; i < 8U; i++) {
+    relay->frames[relay->idx][i] = msg->data[i];
+  }
+  relay->seqs[relay->idx] = relay->rx_seq;
+  relay->idx = (relay->idx + 1U) % AVANTE_MD_RELAY_HISTORY;
+  if (relay->len < AVANTE_MD_RELAY_HISTORY) {
+    relay->len++;
+  }
+}
+
+// Every kept bit must equal one of the recent stock frames, so nothing but openpilot's own bits can be forged.
+// Returns that frame's sequence number if neither it nor a newer frame has been copied yet, 0 otherwise.
+static uint32_t avante_md_relay_copied_frame(const AvanteMdRelay *relay, const CANPacket_t *msg, const uint8_t kept[8]) {
+  uint32_t seq = 0U;
+  for (uint8_t h = 0U; h < relay->len; h++) {
+    bool match = true;
+    for (uint8_t i = 0U; i < 8U; i++) {
+      if (((msg->data[i] ^ relay->frames[h][i]) & kept[i]) != 0U) {
+        match = false;
+      }
+    }
+    if (match && (relay->seqs[h] > seq)) {
+      seq = relay->seqs[h];
+    }
+  }
+  return (seq > relay->copied_seq) ? seq : 0U;
+}
+
+static void avante_md_relay_sent(AvanteMdRelay *relay, uint32_t seq, uint32_t now) {
+  relay->copied_seq   = seq;
+  relay->tx_seen      = true;
+  relay->tx_last_time = now;
+  relay->holding      = true;
+}
+
+// Once the copies stop for longer than the window, the stock frame passes until the next copy.
+static bool avante_md_relay_holding(AvanteMdRelay *relay, uint32_t now, uint32_t window_us) {
+  if (relay->holding && (safety_get_ts_elapsed(now, relay->tx_last_time) > window_us)) {
+    relay->holding = false;
+  }
+  return relay->holding;
+}
+
+// While the buses are joined, panda relays and sends nothing and controls are not allowed, so the car runs on its
+// own wiring. That ends once neither VSM1 nor EMS6 has been heard on the sub bus for the window.
+static bool avante_md_buses_joined(uint32_t now) {
+  if (avante_md_joined && (safety_get_ts_elapsed(now, avante_md_joined_last_time) > AVANTE_MD_JOINED_US)) {
+    avante_md_joined = false;
+  }
+  return avante_md_joined;
 }
 
 // Checks rx_msg_safety_check status for a given addr/bus pair.
@@ -171,6 +263,8 @@ static uint8_t avante_md_get_counter(const CANPacket_t *msg) {
     counter = (msg->data[2] >> 1U) & 0x7FU;
   } else if (msg->addr == AVANTE_MD_CLU2) {
     counter = (msg->data[6] >> 2U) & 0xFU;
+  } else if (msg->addr == AVANTE_MD_EMS6) {
+    counter = (msg->data[7] >> 4U) & 0x3U;
   } else {
     // no counter for this message
   }
@@ -186,6 +280,8 @@ static uint32_t avante_md_get_checksum(const CANPacket_t *msg) {
     checksum = (uint32_t)(msg->data[4] >> 4U);
   } else if (msg->addr == AVANTE_MD_TCU2) {
     checksum = (uint32_t)((msg->data[1] >> 6U) & 0x3U);
+  } else if (msg->addr == AVANTE_MD_EMS6) {
+    checksum = (uint32_t)(msg->data[7] & 0xFU);
   } else {
     // no checksum for this message
   }
@@ -242,6 +338,18 @@ static uint32_t avante_md_compute_checksum(const CANPacket_t *msg) {
       checksum = 0xFFU;
     }
 
+  } else if (msg->addr == AVANTE_MD_EMS6) {
+    // Sum of every nibble but the checksum's own, made up to a multiple of 16
+    uint32_t sum = 0U;
+    for (uint8_t i = 0U; i < 8U; i++) {
+      uint32_t b = (uint32_t)msg->data[i];
+      if (i == 7U) {
+        b &= 0xF0U;
+      }
+      sum += (b & 0xFU) + (b >> 4U);
+    }
+    checksum = (16U - (sum % 16U)) % 16U;
+
   } else {
     // No checksum defined for this message
   }
@@ -251,7 +359,7 @@ static uint32_t avante_md_compute_checksum(const CANPacket_t *msg) {
 
 // ── Vehicle signal predicates ──────────────────────────────────────────────────
 
-// VSM1 RX normal state: idle EPS frame (data[0..5] = 0x00 0x08 0x00 0x00 0x00 0x00,
+// VSM1 RX normal state: the ESC requests no steering (data[0..5] = 0x00 0x08 0x00 0x00 0x00 0x00,
 // data[6] upper nibble = 0x0, checksum matches).
 static bool avante_md_vsm1_normal_state(const CANPacket_t *msg) {
   return (msg->data[0] == 0x00U) &&
@@ -312,9 +420,9 @@ static int avante_md_get_vsm_torque(const CANPacket_t *msg) {
 
 // ── Readiness predicate helpers ───────────────────────────────────────────────
 
-// Returns true when all Vehicle bus messages are fresh AND rx_check passes for
+// Returns true when all main bus messages are fresh AND rx_check passes for
 // VSM1/TCU2 (checksum+counter).
-static bool avante_md_vehicle_bus_ready(uint32_t now) {
+static bool avante_md_main_bus_ready(uint32_t now) {
   bool messages_fresh =
       !avante_md_rx_state_stale(&avante_md_tcs1_state,    now, AVANTE_MD_STALE_FAST_US) &&
       !avante_md_rx_state_stale(&avante_md_vsm1_state,    now, AVANTE_MD_STALE_FAST_US) &&
@@ -325,15 +433,15 @@ static bool avante_md_vehicle_bus_ready(uint32_t now) {
       !avante_md_rx_state_stale(&avante_md_tcu2_state,    now, AVANTE_MD_STALE_FAST_US);
 
   bool safety_checks_pass =
-      avante_md_rx_check_valid((int)AVANTE_MD_VSM1, AVANTE_MD_VEHICLE_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_TCU2, AVANTE_MD_VEHICLE_BUS);
+      avante_md_rx_check_valid((int)AVANTE_MD_VSM1, AVANTE_MD_MAIN_BUS) &&
+      avante_md_rx_check_valid((int)AVANTE_MD_TCU2, AVANTE_MD_MAIN_BUS);
 
   return messages_fresh && safety_checks_pass;
 }
 
-// Returns true when all EPS bus messages are fresh AND rx_check passes for
+// Returns true when all sub bus messages are fresh AND rx_check passes for
 // VSM2/SAS1 (checksum+counter) and CLU1/CLU2 (counter).
-static bool avante_md_eps_bus_ready(uint32_t now) {
+static bool avante_md_sub_bus_ready(uint32_t now) {
   bool messages_fresh =
       !avante_md_rx_state_stale(&avante_md_vsm2_state,  now, AVANTE_MD_STALE_FAST_US) &&
       !avante_md_rx_state_stale(&avante_md_sas1_state,  now, AVANTE_MD_STALE_FAST_US) &&
@@ -342,10 +450,10 @@ static bool avante_md_eps_bus_ready(uint32_t now) {
       !avante_md_rx_state_stale(&avante_md_clu2_state,  now, AVANTE_MD_STALE_10HZ_US);
 
   bool safety_checks_pass =
-      avante_md_rx_check_valid((int)AVANTE_MD_VSM2, AVANTE_MD_EPS_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_SAS1, AVANTE_MD_EPS_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_CLU1, AVANTE_MD_CLUSTER_BUS) &&
-      avante_md_rx_check_valid((int)AVANTE_MD_CLU2, AVANTE_MD_CLUSTER_BUS);
+      avante_md_rx_check_valid((int)AVANTE_MD_VSM2, AVANTE_MD_SUB_BUS) &&
+      avante_md_rx_check_valid((int)AVANTE_MD_SAS1, AVANTE_MD_SUB_BUS) &&
+      avante_md_rx_check_valid((int)AVANTE_MD_CLU1, AVANTE_MD_SUB_BUS) &&
+      avante_md_rx_check_valid((int)AVANTE_MD_CLU2, AVANTE_MD_SUB_BUS);
 
   return messages_fresh && safety_checks_pass;
 }
@@ -360,7 +468,7 @@ static bool avante_md_vehicle_state_normal(void) {
          avante_md_parking_brake_off;
 }
 
-// Returns true when all EPS bus content conditions are normal.
+// Returns true when the MDPS and the steering angle sensor report no fault.
 static bool avante_md_eps_state_normal(void) {
   return avante_md_vsm2_normal && avante_md_sas1_valid;
 }
@@ -379,29 +487,30 @@ static void avante_md_disengage_controls(void) {
 // the last TX-blocking condition was observed; disengages when not ready.
 // Returns true only when both ready and stabilized.
 static bool avante_md_control_prereqs_normal(void) {
-  uint32_t now   = microsecond_timer_get();
-  bool     ready = avante_md_vehicle_bus_ready(now)  &&
-                   avante_md_eps_bus_ready(now)       &&
-                   avante_md_vehicle_state_normal()   &&
-                   avante_md_eps_state_normal();
+  uint32_t now    = microsecond_timer_get();
+  bool     joined = avante_md_buses_joined(now);
+  bool     ready  = !joined                           &&
+                    avante_md_main_bus_ready(now)     &&
+                    avante_md_sub_bus_ready(now)      &&
+                    avante_md_vehicle_state_normal()  &&
+                    avante_md_eps_state_normal();
 
   if (!ready) {
     avante_md_block_last_time = now;
     avante_md_block_seen      = true;
     avante_md_disengage_controls();
+  } else if (avante_md_block_seen &&
+             (safety_get_ts_elapsed(now, avante_md_block_last_time) >= AVANTE_MD_STABILIZE_US)) {
+    avante_md_block_seen = false;
   } else {
-    bool stabilized = !avante_md_block_seen ||
-                      (safety_get_ts_elapsed(now, avante_md_block_last_time) >=
-                       AVANTE_MD_STABILIZE_US);
-    if (stabilized) {
-      controls_allowed = true;
-    }
+    // still stabilizing, or already stable
   }
 
-  bool stabilized_now = !avante_md_block_seen ||
-                        (safety_get_ts_elapsed(now, avante_md_block_last_time) >=
-                         AVANTE_MD_STABILIZE_US);
-  return ready && stabilized_now;
+  bool stabilized = ready && !avante_md_block_seen;
+  if (stabilized) {
+    controls_allowed = true;
+  }
+  return stabilized;
 }
 
 // ── TX VSM1 message validity checks (condition 2) ────────────────────────────
@@ -425,8 +534,8 @@ static bool avante_md_vsm1_tx_control_mode_valid(const CANPacket_t *msg) {
 
 // Minimum inter-TX interval: 7 ms.
 static bool avante_md_vsm1_tx_interval_ok(uint32_t now) {
-  uint32_t elapsed = safety_get_ts_elapsed(now, avante_md_vsm1_tx_last_time);
-  return !avante_md_vsm1_tx_seen || (elapsed >= AVANTE_MD_VSM1_TX_MIN_US);
+  uint32_t elapsed = safety_get_ts_elapsed(now, avante_md_vsm1_relay.tx_last_time);
+  return !avante_md_vsm1_relay.tx_seen || (elapsed >= AVANTE_MD_VSM1_TX_MIN_US);
 }
 
 // Steering torque safety limits.
@@ -471,49 +580,13 @@ static bool avante_md_vsm1_tx_msg_valid(const CANPacket_t *msg, uint32_t now) {
 
 // ── TX CLU1 cruise switch checks ─────────────────────────────────────────────
 
-// Every byte outside the cruise switch bits must equal one of the cluster's recent frames, so
-// speed, odometer, counter and parity can never be forged. Returns that frame's sequence number, 0 if none.
-static uint32_t avante_md_clu1_tx_copied_seq(const CANPacket_t *msg) {
-  static const uint8_t AVANTE_MD_CLU1_COPIED[6] = {1U, 2U, 4U, 5U, 6U, 7U};
-  uint32_t seq = 0U;
-
-  for (uint8_t h = 0U; h < avante_md_clu1_hist_len; h++) {
-    const uint8_t *genuine = avante_md_clu1_hist[h];
-    bool match = ((msg->data[0] & 0xF8U) == (genuine[0] & 0xF8U)) &&
-                 ((msg->data[3] & 0xFEU) == (genuine[3] & 0xFEU));
-    for (uint8_t i = 0U; i < 6U; i++) {
-      if (msg->data[AVANTE_MD_CLU1_COPIED[i]] != genuine[AVANTE_MD_CLU1_COPIED[i]]) {
-        match = false;
-      }
-    }
-    if (match) {
-      seq = avante_md_clu1_hist_seq[h];
-    }
-  }
-  return seq;
-}
-
-// Vehicle conditions required to press SET. The MAIN bit is deliberately not gated: MAIN alone
-// cannot move the car, and it must stay possible to switch cruise off at any speed or gear.
-static bool avante_md_cruise_vehicle_ok(uint32_t now) {
-  return !avante_md_rx_state_stale(&avante_md_tcs5_state, now, AVANTE_MD_STALE_FAST_US) &&
-         !avante_md_rx_state_stale(&avante_md_tcu1_state, now, AVANTE_MD_STALE_FAST_US) &&
-         !avante_md_rx_state_stale(&avante_md_tcu2_state, now, AVANTE_MD_STALE_FAST_US) &&
-         !avante_md_rx_state_stale(&avante_md_clu2_state, now, AVANTE_MD_STALE_10HZ_US) &&
-         avante_md_tcu1_drive       &&
-         avante_md_tcu2_drive       &&
-         avante_md_doors_closed     &&
-         avante_md_seatbelt_latched &&
-         avante_md_parking_brake_off;
-}
-
-// Bounds how long a button can be held, then forces a release window.
-static bool avante_md_clu1_press_gate(uint32_t now, bool pressed) {
+// Bounds how long a button can be held, then forces a release window; switching the cruise off is never held back. A
+// press lasts until no pressed copy has been accepted for the release time.
+static bool avante_md_clu1_press_gate(uint32_t now, bool pressed, bool turn_off) {
   bool allowed = true;
 
-  // A button is released by openpilot going quiet, so a gap in accepted TX ends the press.
-  if (avante_md_clu1_pressing && avante_md_clu1_tx_seen &&
-      (safety_get_ts_elapsed(now, avante_md_clu1_tx_last_time) >= AVANTE_MD_CLU1_RELEASE_US)) {
+  if (avante_md_clu1_pressing &&
+      (safety_get_ts_elapsed(now, avante_md_clu1_pressed_last_time) >= AVANTE_MD_CLU1_RELEASE_US)) {
     avante_md_clu1_pressing = false;
   }
 
@@ -522,56 +595,89 @@ static bool avante_md_clu1_press_gate(uint32_t now, bool pressed) {
     avante_md_clu1_muted = false;
   }
 
-  if (!pressed) {
-    avante_md_clu1_pressing = false;
-  } else if (avante_md_clu1_muted) {
-    allowed = false;
-  } else if (!avante_md_clu1_pressing) {
-    avante_md_clu1_pressing    = true;
-    avante_md_clu1_press_start = now;
-  } else if (safety_get_ts_elapsed(now, avante_md_clu1_press_start) >= AVANTE_MD_CLU1_PRESS_MAX_US) {
-    avante_md_clu1_muted     = true;
-    avante_md_clu1_mute_start = now;
-    avante_md_clu1_pressing  = false;
-    allowed = false;
-  } else {
-    // press still within its budget
+  if (pressed) {
+    if (!turn_off && avante_md_clu1_muted) {
+      allowed = false;
+    } else if (!avante_md_clu1_pressing) {
+      avante_md_clu1_pressing    = true;
+      avante_md_clu1_press_start = now;
+    } else if (!turn_off &&
+               (safety_get_ts_elapsed(now, avante_md_clu1_press_start) >= AVANTE_MD_CLU1_PRESS_MAX_US)) {
+      avante_md_clu1_muted      = true;
+      avante_md_clu1_mute_start = now;
+      avante_md_clu1_pressing   = false;
+      allowed = false;
+    } else {
+      // press still within its budget, or switching the cruise off
+    }
+
+    if (allowed) {
+      avante_md_clu1_pressed_last_time = now;
+    }
   }
 
   return allowed;
 }
 
-static bool avante_md_clu1_tx_msg_valid(const CANPacket_t *msg, uint32_t now) {
-  uint8_t sw_state = msg->data[0] & AVANTE_MD_CLU1_SW_MASK;
-  bool    sw_main  = (msg->data[3] & AVANTE_MD_CLU1_MAIN_MASK) != 0U;
+static bool avante_md_cruise_main_lamp_on(uint32_t now) {
+  return avante_md_cruise_main_lamp &&
+         !avante_md_rx_state_stale(&avante_md_ems6_state, now, AVANTE_MD_STALE_FAST_US) &&
+         avante_md_rx_check_valid((int)AVANTE_MD_EMS6, AVANTE_MD_MAIN_BUS);
+}
 
-  // Each cluster frame is copied at most once and in order, so the powertrain never hears CLU1 faster than the
-  // cluster sends it.
-  uint32_t copied = avante_md_clu1_tx_copied_seq(msg);
-  bool valid = (copied > avante_md_clu1_copied_seq) &&
-               !avante_md_rx_state_stale(&avante_md_clu1_state, now, AVANTE_MD_CLU1_RX_RECENT_US) &&
-               ((sw_state == 0U) || (sw_state == AVANTE_MD_CLU1_SW_SET) || (sw_state == AVANTE_MD_CLU1_SW_CANCEL));
+// The ECM and the MDPS hear only classic standard-ID frames.
+static bool avante_md_classic_frame(const CANPacket_t *msg) {
+  return (msg->extended == 0U) && (msg->fd == 0U);
+}
 
-  if (valid && (sw_state == AVANTE_MD_CLU1_SW_SET)) {
-    valid = (vehicle_speed.min >= AVANTE_MD_SET_MIN_SPEED) &&
-            (vehicle_speed.max <= AVANTE_MD_SET_MAX_SPEED) &&
-            avante_md_cruise_vehicle_ok(now);
+// A classic copy of a recent cluster frame, at least the minimum interval after the last one.
+static bool avante_md_clu1_tx_frame_ok(const CANPacket_t *msg, uint32_t now, uint32_t copied) {
+  bool ok = avante_md_classic_frame(msg) && (copied != 0U) &&
+            !avante_md_rx_state_stale(&avante_md_clu1_state, now, AVANTE_MD_CLU1_RX_RECENT_US);
+
+  if (ok && avante_md_clu1_relay.tx_seen &&
+      (safety_get_ts_elapsed(now, avante_md_clu1_relay.tx_last_time) < AVANTE_MD_CLU1_TX_MIN_US)) {
+    ok = false;
   }
 
-  if (valid && avante_md_clu1_tx_seen &&
-      (safety_get_ts_elapsed(now, avante_md_clu1_tx_last_time) < AVANTE_MD_CLU1_TX_MIN_US)) {
-    valid = false;
+  return ok;
+}
+
+static bool avante_md_clu1_tx_buttons_ok(const CANPacket_t *msg, uint32_t now, bool prereqs_ok) {
+  uint8_t sw_state  = msg->data[0] & AVANTE_MD_CLU1_SW_MASK;
+  bool    sw_main   = (msg->data[3] & AVANTE_MD_CLU1_MAIN_MASK) != 0U;
+  bool    pressed   = (sw_state != 0U) || sw_main;
+  bool    new_press = !avante_md_clu1_pressing ||
+                      (safety_get_ts_elapsed(now, avante_md_clu1_pressed_last_time) >= AVANTE_MD_CLU1_RELEASE_US);
+  // The ECM toggles the main on every MAIN edge it hears: after a copy without MAIN, or once it has heard the
+  // cluster's own frame. Each edge is judged by the lamp.
+  bool    main_edge = sw_main && (new_press || !avante_md_clu1_main_sent || !avante_md_clu1_relay.holding);
+  bool    main_off  = main_edge ? avante_md_cruise_main_lamp_on(now) : avante_md_clu1_main_off;
+  bool    turn_off  = pressed && (sw_state != AVANTE_MD_CLU1_SW_SET) && (!sw_main || main_off);
+
+  bool ok = (sw_state == 0U) || (sw_state == AVANTE_MD_CLU1_SW_SET) || (sw_state == AVANTE_MD_CLU1_SW_CANCEL);
+  if (ok && (sw_state == AVANTE_MD_CLU1_SW_SET)) {
+    ok = prereqs_ok &&
+         (vehicle_speed.min >= AVANTE_MD_SET_MIN_SPEED) &&
+         (vehicle_speed.max <= AVANTE_MD_SET_MAX_SPEED);
   }
 
-  if (valid) {
-    valid = avante_md_clu1_press_gate(now, (sw_state != 0U) || sw_main);
+  if (ok && sw_main) {
+    ok = prereqs_ok || main_off;
   }
 
-  if (valid) {
-    avante_md_clu1_copied_seq = copied;
+  if (ok) {
+    ok = avante_md_clu1_press_gate(now, pressed, turn_off);
   }
 
-  return valid;
+  if (ok) {
+    avante_md_clu1_main_sent = sw_main;
+    if (main_edge) {
+      avante_md_clu1_main_off = main_off;
+    }
+  }
+
+  return ok;
 }
 
 // ── Speed update from TCS5 ────────────────────────────────────────────────────
@@ -594,7 +700,7 @@ static void avante_md_update_speed_from_tcs5(const CANPacket_t *msg) {
 static void avante_md_rx_hook(const CANPacket_t *msg) {
   uint32_t now = microsecond_timer_get();
 
-  if (msg->bus == (unsigned char)AVANTE_MD_VEHICLE_BUS) {
+  if (msg->bus == (unsigned char)AVANTE_MD_MAIN_BUS) {
     if (msg->addr == AVANTE_MD_TCS1) {
       avante_md_update_rx_state(&avante_md_tcs1_state, now);
     }
@@ -602,6 +708,7 @@ static void avante_md_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == AVANTE_MD_VSM1) {
       avante_md_update_rx_state(&avante_md_vsm1_state, now);
       avante_md_vsm1_normal = avante_md_vsm1_normal_state(msg);
+      avante_md_relay_rx(&avante_md_vsm1_relay, msg);
     }
 
     if (msg->addr == AVANTE_MD_TCS5) {
@@ -626,9 +733,14 @@ static void avante_md_rx_hook(const CANPacket_t *msg) {
       avante_md_update_rx_state(&avante_md_tcu2_state, now);
       avante_md_tcu2_drive = avante_md_tcu2_in_drive(msg);
     }
+
+    if (msg->addr == AVANTE_MD_EMS6) {
+      avante_md_update_rx_state(&avante_md_ems6_state, now);
+      avante_md_cruise_main_lamp = (msg->data[3] & 0x02U) != 0U;
+    }
   }
 
-  if (msg->bus == (unsigned char)AVANTE_MD_EPS_BUS) {
+  if (msg->bus == (unsigned char)AVANTE_MD_SUB_BUS) {
     if (msg->addr == AVANTE_MD_VSM2) {
       avante_md_update_rx_state(&avante_md_vsm2_state, now);
       avante_md_vsm2_normal = avante_md_vsm2_fault_free(msg);
@@ -643,21 +755,11 @@ static void avante_md_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == AVANTE_MD_MDPS1) {
       avante_md_update_rx_state(&avante_md_mdps1_state, now);
     }
-  }
 
-  if (msg->bus == (unsigned char)AVANTE_MD_CLUSTER_BUS) {
     if (msg->addr == AVANTE_MD_CLU1) {
       avante_md_update_rx_state(&avante_md_clu1_state, now);
       avante_md_parking_brake_off = avante_md_clu1_parking_brake_off(msg);
-      avante_md_clu1_rx_seq++;
-      for (uint8_t i = 0U; i < 8U; i++) {
-        avante_md_clu1_hist[avante_md_clu1_hist_idx][i] = msg->data[i];
-      }
-      avante_md_clu1_hist_seq[avante_md_clu1_hist_idx] = avante_md_clu1_rx_seq;
-      avante_md_clu1_hist_idx = (avante_md_clu1_hist_idx + 1U) % AVANTE_MD_CLU1_HISTORY;
-      if (avante_md_clu1_hist_len < AVANTE_MD_CLU1_HISTORY) {
-        avante_md_clu1_hist_len++;
-      }
+      avante_md_relay_rx(&avante_md_clu1_relay, msg);
     }
 
     if (msg->addr == AVANTE_MD_CLU2) {
@@ -675,73 +777,72 @@ static void avante_md_rx_hook(const CANPacket_t *msg) {
 }
 
 static bool avante_md_tx_hook(const CANPacket_t *msg) {
+  // Bits a copy keeps from its stock frame: VSM1 carries openpilot's torque request, defect flag and checksum, CLU1
+  // its cruise switch bits.
+  static const uint8_t AVANTE_MD_VSM1_KEPT[8] = {0x00U, 0x00U, 0xFEU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x00U};
+  static const uint8_t AVANTE_MD_CLU1_KEPT[8] = {0xF8U, 0xFFU, 0xFFU, 0xFEU, 0xFFU, 0xFFU, 0xFFU, 0xFFU};
   bool tx = true;
 
   if ((msg->addr == AVANTE_MD_VSM1) &&
-      (msg->bus  == (unsigned char)AVANTE_MD_EPS_BUS)) {
-    uint32_t now = microsecond_timer_get();
+      (msg->bus  == (unsigned char)AVANTE_MD_SUB_BUS)) {
+    uint32_t now    = microsecond_timer_get();
+    uint32_t copied = avante_md_relay_copied_frame(&avante_md_vsm1_relay, msg, AVANTE_MD_VSM1_KEPT);
 
     // Fresh prerequisite check at TX time catches stale messages not yet
     // detected by the rx_hook (e.g., if a message went stale since last RX).
     bool prereqs_ok = avante_md_control_prereqs_normal();
-    tx = prereqs_ok && avante_md_vsm1_tx_msg_valid(msg, now);
+    tx = prereqs_ok && avante_md_classic_frame(msg) && (copied != 0U) && avante_md_vsm1_tx_msg_valid(msg, now);
 
     if (tx) {
-      avante_md_vsm1_tx_seen      = true;
-      avante_md_vsm1_tx_last_time = now;
+      avante_md_relay_sent(&avante_md_vsm1_relay, copied, now);
     }
   }
 
   if ((msg->addr == AVANTE_MD_CLU1) &&
-      (msg->bus  == (unsigned char)AVANTE_MD_VEHICLE_BUS)) {
-    uint32_t now = microsecond_timer_get();
+      (msg->bus  == (unsigned char)AVANTE_MD_MAIN_BUS)) {
+    uint32_t now    = microsecond_timer_get();
+    uint32_t copied = avante_md_relay_copied_frame(&avante_md_clu1_relay, msg, AVANTE_MD_CLU1_KEPT);
 
-    tx = avante_md_clu1_tx_msg_valid(msg, now);
+    bool prereqs_ok = avante_md_control_prereqs_normal();
+    bool frame_ok   = !avante_md_buses_joined(now) && avante_md_clu1_tx_frame_ok(msg, now, copied);
 
-    if (tx) {
-      avante_md_clu1_tx_seen      = true;
-      avante_md_clu1_tx_last_time = now;
-      avante_md_clu1_holding      = true;
+    // Only a frame that passes as a copy has its buttons judged, so nothing else counts toward a press.
+    if (frame_ok) {
+      tx = avante_md_clu1_tx_buttons_ok(msg, now, prereqs_ok);
+      if (tx) {
+        avante_md_relay_sent(&avante_md_clu1_relay, copied, now);
+      } else {
+        // A copy refused for its buttons ends the hold, so the ECM hears the cluster's next frame.
+        avante_md_clu1_relay.holding = false;
+      }
+    } else {
+      // a frame that does not pass as a copy now leaves the hold to its window
+      tx = false;
     }
   }
 
   return tx;
 }
 
-// Returns true when openpilot sent VSM1 within the recent window (30 ms).
-static bool avante_md_op_vsm1_recent(uint32_t now) {
-  return avante_md_vsm1_tx_seen &&
-         (safety_get_ts_elapsed(now, avante_md_vsm1_tx_last_time) <=
-          AVANTE_MD_OP_VSM1_RECENT_US);
-}
-
 static bool avante_md_fwd_hook(int bus_num, int addr) {
-  bool block = false;
+  uint32_t now = microsecond_timer_get();
 
-  if (addr == (int)AVANTE_MD_VSM1) {
-    if (bus_num == (int)AVANTE_MD_VEHICLE_BUS) {
-      // Block forwarding when: prereqs normal AND openpilot sent VSM1 recently.
-      // Allow forwarding otherwise so the MDPS receives the stock VSM1.
-      uint32_t now = microsecond_timer_get();
-      block = avante_md_control_prereqs_normal() &&
-              avante_md_op_vsm1_recent(now);
-    } else if (bus_num == (int)AVANTE_MD_EPS_BUS) {
-      // MDPS VSM1 feedback is always blocked from reaching bus 0.
-      block = true;
-    } else {
-      // no action
-    }
+  bool main_bus_sender = (addr == (int)AVANTE_MD_VSM1) || (addr == (int)AVANTE_MD_EMS6);
+  if (main_bus_sender && (bus_num == (int)AVANTE_MD_SUB_BUS)) {
+    avante_md_joined           = true;
+    avante_md_joined_last_time = now;
+  }
+  bool block = avante_md_buses_joined(now);
+
+  // The ESC's own VSM1 also passes whenever the prerequisites fail, so its stability requests reach the MDPS.
+  if (!block && (addr == (int)AVANTE_MD_VSM1) && (bus_num == (int)AVANTE_MD_MAIN_BUS)) {
+    bool prereqs_ok = avante_md_control_prereqs_normal();
+    bool replaced   = avante_md_relay_holding(&avante_md_vsm1_relay, now, AVANTE_MD_OP_VSM1_RECENT_US);
+    block = prereqs_ok && replaced;
   }
 
-  // While openpilot copies the cluster's CLU1 to press a cruise button, its copies are the only CLU1 the
-  // powertrain hears; the cluster's own frames pass again once the copies stop.
-  if ((addr == (int)AVANTE_MD_CLU1) && (bus_num == (int)AVANTE_MD_CLUSTER_BUS)) {
-    uint32_t now = microsecond_timer_get();
-    if (avante_md_clu1_holding &&
-        (safety_get_ts_elapsed(now, avante_md_clu1_tx_last_time) > AVANTE_MD_OP_CLU1_RECENT_US)) {
-      avante_md_clu1_holding = false;
-    }
-    block = avante_md_clu1_holding;
+  if (!block && (addr == (int)AVANTE_MD_CLU1) && (bus_num == (int)AVANTE_MD_SUB_BUS)) {
+    block = avante_md_relay_holding(&avante_md_clu1_relay, now, AVANTE_MD_OP_CLU1_RECENT_US);
   }
 
   return block;
@@ -762,6 +863,7 @@ static void avante_md_reset_state(void) {
   avante_md_reset_rx_state(&avante_md_vsm2_state);
   avante_md_reset_rx_state(&avante_md_sas1_state);
   avante_md_reset_rx_state(&avante_md_mdps1_state);
+  avante_md_reset_rx_state(&avante_md_ems6_state);
 
   avante_md_vsm1_normal       = false;
   avante_md_vsm2_normal       = false;
@@ -771,77 +873,74 @@ static void avante_md_reset_state(void) {
   avante_md_doors_closed      = false;
   avante_md_seatbelt_latched  = false;
   avante_md_parking_brake_off = false;
+  avante_md_cruise_main_lamp  = false;
 
-  avante_md_vsm1_tx_seen      = false;
-  avante_md_vsm1_tx_last_time = 0U;
-  for (uint8_t i = 0U; i < AVANTE_MD_CLU1_HISTORY; i++) {
-    for (uint8_t j = 0U; j < 8U; j++) {
-      avante_md_clu1_hist[i][j] = 0U;
-    }
-    avante_md_clu1_hist_seq[i] = 0U;
-  }
-  avante_md_clu1_hist_len     = 0U;
-  avante_md_clu1_hist_idx     = 0U;
-  avante_md_clu1_rx_seq       = 0U;
-  avante_md_clu1_copied_seq   = 0U;
-  avante_md_clu1_holding      = false;
-  avante_md_clu1_tx_seen      = false;
-  avante_md_clu1_tx_last_time = 0U;
-  avante_md_clu1_pressing     = false;
-  avante_md_clu1_press_start  = 0U;
-  avante_md_clu1_muted        = false;
-  avante_md_clu1_mute_start   = 0U;
+  avante_md_relay_reset(&avante_md_vsm1_relay);
+  avante_md_relay_reset(&avante_md_clu1_relay);
+  avante_md_clu1_pressing          = false;
+  avante_md_clu1_press_start       = 0U;
+  avante_md_clu1_pressed_last_time = 0U;
+  avante_md_clu1_muted             = false;
+  avante_md_clu1_mute_start        = 0U;
+  avante_md_clu1_main_sent         = false;
+  avante_md_clu1_main_off          = false;
   avante_md_steer_req_violation_latched = false;
 
   avante_md_block_seen      = false;
   avante_md_block_last_time = 0U;
+
+  avante_md_joined           = false;
+  avante_md_joined_last_time = 0U;
 }
 
 static safety_config avante_md_init(uint16_t param) {
   static const CanMsg AVANTE_MD_TX_MSGS[] = {
-    {AVANTE_MD_VSM1, AVANTE_MD_EPS_BUS, 8,
-     .check_relay = false, .disable_static_blocking = true},
-    {AVANTE_MD_CLU1, AVANTE_MD_VEHICLE_BUS, 8,
-     .check_relay = false, .disable_static_blocking = true},
+    // A relay malfunction would latch and keep the sub bus cut off after the harness splits the buses again, so
+    // joined buses are handled by the fwd hook instead.
+    {AVANTE_MD_VSM1, AVANTE_MD_SUB_BUS, 8, .check_relay = false},
+    {AVANTE_MD_CLU1, AVANTE_MD_MAIN_BUS, 8, .check_relay = false},
   };
 
   static RxCheck avante_md_rx_checks[] = {
-    // Vehicle bus — staleness only (checksum verified by framework, counter not required)
-    {.msg = {{AVANTE_MD_TCS1, AVANTE_MD_VEHICLE_BUS, 8, 100U,
+    // Main bus — staleness only (checksum verified by framework, counter not required)
+    {.msg = {{AVANTE_MD_TCS1, AVANTE_MD_MAIN_BUS, 8, 100U,
               .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
-    // Vehicle bus — checksum + counter required (VSM1)
-    {.msg = {{AVANTE_MD_VSM1, AVANTE_MD_VEHICLE_BUS, 8, 100U,
+    // Main bus — checksum + counter required (VSM1)
+    {.msg = {{AVANTE_MD_VSM1, AVANTE_MD_MAIN_BUS, 8, 100U,
               .max_counter = 15U, .ignore_quality_flag = true}, {0}, {0}}},
-    // Vehicle bus — staleness only
-    {.msg = {{AVANTE_MD_TCS5, AVANTE_MD_VEHICLE_BUS, 8, 50U,
+    // Main bus — staleness only
+    {.msg = {{AVANTE_MD_TCS5, AVANTE_MD_MAIN_BUS, 8, 50U,
               .ignore_checksum = true, .ignore_counter = true,
               .ignore_quality_flag = true}, {0}, {0}}},
-    {.msg = {{AVANTE_MD_ESP2, AVANTE_MD_VEHICLE_BUS, 8, 100U,
+    {.msg = {{AVANTE_MD_ESP2, AVANTE_MD_MAIN_BUS, 8, 100U,
               .ignore_checksum = true, .ignore_counter = true,
               .ignore_quality_flag = true}, {0}, {0}}},
-    {.msg = {{AVANTE_MD_WHL_PUL, AVANTE_MD_VEHICLE_BUS, 8, 100U,
+    // Main bus — checksum, no counter (WHL_PUL)
+    {.msg = {{AVANTE_MD_WHL_PUL, AVANTE_MD_MAIN_BUS, 8, 100U,
               .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
-    // Vehicle bus — staleness only (TCU1)
-    {.msg = {{AVANTE_MD_TCU1, AVANTE_MD_VEHICLE_BUS, 8, 100U,
+    // Main bus — staleness only (TCU1)
+    {.msg = {{AVANTE_MD_TCU1, AVANTE_MD_MAIN_BUS, 8, 100U,
               .ignore_checksum = true, .ignore_counter = true,
               .ignore_quality_flag = true}, {0}, {0}}},
-    // Vehicle bus — checksum + counter required (TCU2)
-    {.msg = {{AVANTE_MD_TCU2, AVANTE_MD_VEHICLE_BUS, 8, 100U,
+    // Main bus — checksum + counter required (TCU2, EMS6)
+    {.msg = {{AVANTE_MD_TCU2, AVANTE_MD_MAIN_BUS, 8, 100U,
               .max_counter = 3U, .ignore_quality_flag = true}, {0}, {0}}},
-    // EPS bus — checksum + counter required (VSM2, SAS1)
-    {.msg = {{AVANTE_MD_VSM2, AVANTE_MD_EPS_BUS, 8, 100U,
+    {.msg = {{AVANTE_MD_EMS6, AVANTE_MD_MAIN_BUS, 8, 100U,
+              .max_counter = 3U, .ignore_quality_flag = true}, {0}, {0}}},
+    // Sub bus — checksum + counter required (VSM2, SAS1)
+    {.msg = {{AVANTE_MD_VSM2, AVANTE_MD_SUB_BUS, 8, 100U,
               .max_counter = 15U, .ignore_quality_flag = true}, {0}, {0}}},
-    {.msg = {{AVANTE_MD_SAS1, AVANTE_MD_EPS_BUS, 5, 100U,
+    {.msg = {{AVANTE_MD_SAS1, AVANTE_MD_SUB_BUS, 5, 100U,
               .max_counter = 15U, .ignore_quality_flag = true}, {0}, {0}}},
-    // EPS bus — staleness only (MDPS1)
-    {.msg = {{AVANTE_MD_MDPS1, AVANTE_MD_EPS_BUS, 3, 100U,
+    // Sub bus — staleness only (MDPS1)
+    {.msg = {{AVANTE_MD_MDPS1, AVANTE_MD_SUB_BUS, 3, 100U,
               .ignore_checksum = true, .ignore_counter = true,
               .ignore_quality_flag = true}, {0}, {0}}},
-    // Cluster bus — counter required (CLU1, CLU2)
-    {.msg = {{AVANTE_MD_CLU1, AVANTE_MD_CLUSTER_BUS, 8, 50U,
+    // Sub bus — counter required (CLU1, CLU2)
+    {.msg = {{AVANTE_MD_CLU1, AVANTE_MD_SUB_BUS, 8, 50U,
               .ignore_checksum = true, .max_counter = 127U,
               .ignore_quality_flag = true}, {0}, {0}}},
-    {.msg = {{AVANTE_MD_CLU2, AVANTE_MD_CLUSTER_BUS, 8, 10U,
+    {.msg = {{AVANTE_MD_CLU2, AVANTE_MD_SUB_BUS, 8, 10U,
               .ignore_checksum = true, .max_counter = 15U,
               .ignore_quality_flag = true}, {0}, {0}}},
   };

@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
+import re
 import unittest
+from pathlib import Path
 
-from opendbc.car.avante_md.avantecan import CLU1, CLU1_SW_NONE, CLU1_SW_SET, Clu1Copier, create_clu1
+from opendbc.car.avante_md.avantecan import CLU1, CLU1_SW_SET, StockFrames, create_clu1
 from opendbc.car.avante_md.carstate import EcoLongPress
 from opendbc.car.avante_md.cruise import ButtonRequest, CruiseState, CruiseStateMachine
 from opendbc.car.avante_md.values import CanBus, CruiseParams
 
 FRAME = 10_000_000
 CLUSTER_FRAME = 20_000_000
-# The ECM hears every release copy openpilot sends and at least one more released frame before the next press.
-RELEASE_FLOOR = (Clu1Copier.RELEASE_COPIES + 1) * CLUSTER_FRAME
+SAFETY_HEADER = (Path(__file__).resolve().parents[3] / "safety" / "modes" / "avante_md.h").read_text()
+
+
+def panda_nanos(name: str) -> int:
+  return 1000 * int(re.search(rf"#define {name}\s+(\d+)U", SAFETY_HEADER)[1])
+
+
+# panda counts pressed copies closer together than this as one press
+RELEASE_FLOOR = panda_nanos("AVANTE_MD_CLU1_RELEASE_US")
 LAMP_LATENCY = 100_000_000
+SECOND_NANOS = 1_000_000_000
+# panda passes MAIN on and SET once the prerequisites have held this long
+STABLE = CruiseParams.PRECOND_STABLE_NANOS
 MAIN_FAULT_BUDGET = CruiseParams.MAX_PRESS_ATTEMPTS * (CruiseParams.MAIN_PRESS_NANOS +
                                                        CruiseParams.MAIN_SETTLE_NANOS + 2 * FRAME)
 
@@ -48,6 +60,28 @@ class FakeEcm:
     else:
       self._set_since = None
 
+  def lamps(self, now):
+    return self.main, self.set
+
+
+class LaggingEcm(FakeEcm):
+  """Shows its lamps late, so a second MAIN edge can land before the first one shows."""
+  LAG = 300_000_000
+
+  def __init__(self, **kwargs):
+    super().__init__(**kwargs)
+    self.main_edges = 0
+    self._shown = [(0, self.main, self.set)]
+
+  def update(self, now, sw_main, sw_state):
+    main = self.main
+    super().update(now, sw_main, sw_state)
+    self.main_edges += self.main != main
+    self._shown.append((now, self.main, self.set))
+
+  def lamps(self, now):
+    return next(((m, s) for t, m, s in reversed(self._shown) if t <= now - self.LAG), self._shown[0][1:])
+
 
 class Sim:
   def __init__(self, ecm=None, v_kph=60.):
@@ -56,15 +90,28 @@ class Sim:
     self.now = 0
     self.v = v_kph
     self.precond = True
+    self.urgent = False
     self.lamps_valid = True
     self.clu1_fresh = True
+    self.request = ButtonRequest.NONE
 
   def step(self, long_press=False):
     self.now += FRAME
     self.ecm.update(self.now, self.sm.sw_main, self.sm.sw_state)
-    self.sm.update(self.now, long_press, self.lamps_valid, self.ecm.main, self.ecm.set,
-                   self.v, self.precond, self.clu1_fresh)
+    lamp_main, lamp_set = self.ecm.lamps(self.now)
+    following = self.request != ButtonRequest.NONE
+    self.sm.update(self.now, long_press, self.lamps_valid, lamp_main, lamp_set, self.v, self.precond, self.clu1_fresh,
+                   follow_active=following, request=self.request, coast_requested=self.request == ButtonRequest.CANCEL,
+                   urgent=self.urgent)
     return self.sm.state
+
+  def run_until(self, predicate, limit):
+    end = self.now + limit
+    while self.now < end:
+      self.step()
+      if predicate():
+        return True
+    return False
 
   def run(self, nanos, long_press=False):
     end = self.now + nanos
@@ -74,7 +121,7 @@ class Sim:
     return self.sm.state
 
   def engage(self):
-    self.run(FRAME)                       # leave INIT
+    self.run(STABLE)                      # leave INIT
     self.step(long_press=True)
     self.run(5 * LAMP_LATENCY + CruiseParams.SET_READY_DWELL_NANOS + CruiseParams.GAP_NANOS)
     return self.sm.state
@@ -135,14 +182,14 @@ class TestCruiseStateMachine(unittest.TestCase):
     self.assertEqual(CruiseState.ACTIVE, sim.engage())
     self.assertTrue(sim.ecm.main)
     self.assertTrue(sim.ecm.set)
-    self.assertFalse(sim.sm.transmitting)
+    self.assertFalse(sim.sm.buttons_pressed)
 
   def test_long_press_does_not_engage_when_engaging_is_off(self):
     sim = Sim()
     sim.sm.allow_engage = False
     self.assertEqual(CruiseState.IDLE, sim.engage())
     self.assertFalse(sim.ecm.main)
-    self.assertFalse(sim.sm.transmitting)
+    self.assertFalse(sim.sm.buttons_pressed)
 
   def test_engaged_cruise_still_switches_off_when_engaging_is_off(self):
     sim = Sim()
@@ -185,29 +232,29 @@ class TestCruiseStateMachine(unittest.TestCase):
 
   def test_externally_set_cruise_is_adopted_without_pressing(self):
     sim = Sim(v_kph=0.)
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     sim.run(5 * LAMP_LATENCY)
     self.assertEqual(CruiseState.WAIT_SET_READY, sim.sm.state)
 
     sim.ecm.set = True
     self.assertEqual(CruiseState.ACTIVE, sim.step())
-    self.assertFalse(sim.sm.transmitting)
+    self.assertFalse(sim.sm.buttons_pressed)
 
   def test_main_lamp_loss_while_setting_returns_to_idle(self):
     sim = Sim(FakeEcm(set_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     sim.run(5 * LAMP_LATENCY + CruiseParams.SET_READY_DWELL_NANOS + CruiseParams.GAP_NANOS)
     self.assertEqual(CruiseState.PRESS_SET, sim.sm.state)
 
     sim.ecm.main = False
     self.assertEqual(CruiseState.IDLE, sim.step())
-    self.assertFalse(sim.sm.transmitting)
+    self.assertFalse(sim.sm.buttons_pressed)
 
   def test_speed_below_minimum_blocks_set(self):
     sim = Sim(v_kph=CruiseParams.SET_SPEED_MIN_KPH - 1.)
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     self.assertEqual(CruiseState.WAIT_SET_READY, sim.run(5 * LAMP_LATENCY))
     self.assertTrue(sim.ecm.main)
@@ -218,14 +265,14 @@ class TestCruiseStateMachine(unittest.TestCase):
 
   def test_speed_above_maximum_blocks_set(self):
     sim = Sim(v_kph=CruiseParams.SET_SPEED_MAX_KPH + 1.)
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     self.assertEqual(CruiseState.WAIT_SET_READY, sim.run(5 * LAMP_LATENCY))
     self.assertFalse(sim.ecm.set)
 
   def test_set_ready_timeout_reverts_main(self):
     sim = Sim(v_kph=0.)
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     sim.run(5 * LAMP_LATENCY)
     self.assertTrue(sim.ecm.main)
@@ -235,15 +282,15 @@ class TestCruiseStateMachine(unittest.TestCase):
 
   def test_main_press_without_lamp_faults_after_retries(self):
     sim = Sim(FakeEcm(main_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     budget = MAIN_FAULT_BUDGET
     self.assertEqual(CruiseState.FAULT, sim.run(budget + FRAME))
-    self.assertFalse(sim.sm.transmitting)
+    self.assertFalse(sim.sm.buttons_pressed)
 
   def test_set_press_without_lamp_faults_after_retries(self):
     sim = Sim(FakeEcm(set_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     budget = CruiseParams.MAX_PRESS_ATTEMPTS * (CruiseParams.SET_PRESS_NANOS + CruiseParams.SET_SETTLE_NANOS +
                                                 CruiseParams.GAP_NANOS + CruiseParams.SET_READY_DWELL_NANOS)
@@ -251,7 +298,7 @@ class TestCruiseStateMachine(unittest.TestCase):
 
   def test_fault_is_cleared_by_a_new_long_press(self):
     sim = Sim(FakeEcm(main_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     budget = MAIN_FAULT_BUDGET
     self.assertEqual(CruiseState.FAULT, sim.run(budget + FRAME))
@@ -261,7 +308,7 @@ class TestCruiseStateMachine(unittest.TestCase):
 
   def test_fault_survives_signal_loss(self):
     sim = Sim(FakeEcm(main_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     budget = MAIN_FAULT_BUDGET
     sim.run(budget + FRAME)
@@ -269,31 +316,32 @@ class TestCruiseStateMachine(unittest.TestCase):
     sim.lamps_valid = False
     self.assertEqual(CruiseState.FAULT, sim.run(10 * FRAME))
 
-  def test_lost_preconditions_stop_transmitting_and_resync(self):
+  def test_short_loss_keeps_the_cruise_and_presses_nothing(self):
     sim = Sim()
     sim.engage()
 
     sim.precond = False
-    self.assertEqual(CruiseState.INIT, sim.step())
-    self.assertFalse(sim.sm.transmitting)
+    self.assertEqual(CruiseState.ACTIVE, sim.run(CruiseParams.PRECOND_GRACE_NANOS - 2 * FRAME))
+    self.assertFalse(sim.sm.buttons_pressed)
 
     sim.precond = True
     self.assertEqual(CruiseState.ACTIVE, sim.step())
+    self.assertTrue(sim.sm.armed)
 
-  def test_stale_clu1_stops_transmitting(self):
+  def test_stale_clu1_releases_the_buttons(self):
     sim = Sim(FakeEcm(main_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     sim.run(3 * FRAME)
-    self.assertTrue(sim.sm.transmitting)
+    self.assertTrue(sim.sm.buttons_pressed)
 
     sim.clu1_fresh = False
     sim.step()
-    self.assertFalse(sim.sm.transmitting)
+    self.assertFalse(sim.sm.buttons_pressed)
 
   def test_main_press_is_released_between_attempts(self):
     sim = Sim(FakeEcm(main_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
 
     pressed = []
@@ -305,7 +353,7 @@ class TestCruiseStateMachine(unittest.TestCase):
 
   def test_main_press_released_as_soon_as_the_lamp_answers(self):
     sim = Sim()
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     while sim.sm.state == CruiseState.PRESS_MAIN_ON:
       sim.step()
@@ -314,29 +362,75 @@ class TestCruiseStateMachine(unittest.TestCase):
 
   def test_long_press_is_ignored_while_a_press_is_running(self):
     sim = Sim(FakeEcm(main_responds=False))
-    sim.run(FRAME)
+    sim.run(STABLE)
     sim.step(long_press=True)
     sim.run(3 * FRAME)
     self.assertEqual(CruiseState.PRESS_MAIN_ON, sim.step(long_press=True))
 
-  def test_next_press_waits_for_the_release_to_be_heard(self):
-    sim = Sim()
-    sim.run(FRAME)
+  def test_release_outlasts_the_panda_press_end_by_a_cluster_frame(self):
+    self.assertGreaterEqual(CruiseParams.RELEASE_NANOS, RELEASE_FLOOR + CLUSTER_FRAME)
+
+  def test_presses_wait_out_the_panda_stabilization(self):
+    self.assertGreaterEqual(CruiseParams.PRECOND_STABLE_NANOS, panda_nanos("AVANTE_MD_STABILIZE_US") + FRAME)
+
+  def test_blip_right_after_main_went_on_keeps_the_engagement(self):
+    sim = Sim(LaggingEcm())
+    sim.run(STABLE)
     sim.step(long_press=True)
-    sim.step(long_press=True)  # asks for off while MAIN is still being pressed on
+    self.assertTrue(sim.run_until(lambda: sim.ecm.main_edges == 1, CruiseParams.MAIN_PRESS_NANOS))
+    sim.precond = False
+    sim.step()
+    sim.precond = True
+    self.assertEqual(CruiseState.ACTIVE, sim.run(5 * LaggingEcm.LAG + 5 * LAMP_LATENCY + CruiseParams.GAP_NANOS +
+                                                 CruiseParams.SET_READY_DWELL_NANOS))
+    self.assertEqual(1, sim.ecm.main_edges)
 
-    released = pressed_again = None
-    while pressed_again is None and sim.now < 5 * LAMP_LATENCY:
-      was_pressing = sim.sm.transmitting
+  def test_urgent_loss_right_after_main_went_on_switches_it_back_off(self):
+    sim = Sim(LaggingEcm())
+    sim.run(STABLE)
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: sim.ecm.main_edges == 1, CruiseParams.MAIN_PRESS_NANOS))
+    sim.precond, sim.urgent = False, True
+    sim.run(5 * SECOND_NANOS)
+    self.assertFalse(sim.ecm.main)
+    self.assertEqual(2, sim.ecm.main_edges)
+
+  def test_lasting_loss_during_a_main_off_coast_keeps_one_edge(self):
+    sim = Sim(LaggingEcm(main=True, set_=True))
+    sim.run(STABLE)
+    self.assertEqual(CruiseState.ACTIVE, sim.sm.state)
+    sim.sm._cancel_unsupported_since = sim.now  # a lead coast switches MAIN off instead of canceling
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS - 20 * FRAME)
+    sim.request = ButtonRequest.CANCEL  # the loss lasts once the ECM took this MAIN edge, before its lamp shows it
+    sim.run(20 * FRAME + CruiseParams.MAIN_PRESS_NANOS + CruiseParams.MAIN_SETTLE_NANOS)
+    self.assertEqual(1, sim.ecm.main_edges)
+    self.assertFalse(sim.ecm.main)
+
+  def test_next_press_waits_for_the_release_to_be_heard(self):
+    sim = Sim(v_kph=0.)
+    sim.run(STABLE)
+    sim.step(long_press=True)
+    while sim.sm.state == CruiseState.PRESS_MAIN_ON:
       sim.step()
-      if was_pressing and not sim.sm.transmitting:
-        released = sim.now
-      elif released is not None and sim.sm.transmitting:
-        pressed_again = sim.now
-
-    self.assertIsNotNone(pressed_again)
+    released = sim.now
+    sim.step(long_press=True)  # asks for off as soon as MAIN is on
+    while not sim.sm.buttons_pressed:
+      sim.step()
     self.assertEqual(CruiseState.PRESS_MAIN_OFF, sim.sm.state)
-    self.assertGreaterEqual(pressed_again - released, RELEASE_FLOOR)
+    self.assertGreaterEqual(sim.now - released, RELEASE_FLOOR)
+    sim.run(5 * LAMP_LATENCY)
+    self.assertFalse(sim.ecm.main)
+
+  def test_off_request_while_main_is_pressed_on_lets_go_for_the_lamp_to_decide(self):
+    sim = Sim()
+    sim.run(STABLE)
+    sim.step(long_press=True)
+    sim.step()
+    self.assertTrue(sim.sm.buttons_pressed)
+    sim.step(long_press=True)
+    self.assertFalse(sim.sm.buttons_pressed)
+    self.assertEqual(CruiseState.IDLE, sim.run(CruiseParams.MAIN_SETTLE_NANOS + FRAME))
     sim.run(5 * LAMP_LATENCY)
     self.assertFalse(sim.ecm.main)
 
@@ -349,42 +443,37 @@ class TestCruiseStateMachine(unittest.TestCase):
 
     update()
     self.assertEqual(CruiseState.ACTIVE, sm.state)
+    while now < FRAME + CruiseParams.PRECOND_STABLE_NANOS:  # panda takes SET once the prerequisites have held this long
+      now += FRAME
+      update()
     now += FRAME
     update(request=ButtonRequest.DECEL)
     self.assertEqual(CLU1_SW_SET, sm.sw_state)
     now += FRAME
     update(precond=False)  # a one-frame precondition blip cuts the tap short
     released = now
+    self.assertFalse(sm.buttons_pressed)
+    self.assertEqual(-1, sm.tap_event)  # the cut tap may have counted; the estimator weighs the engine's answer
     pressed = None
-    while pressed is None and now - released < 50 * FRAME:
+    while pressed is None and now - released < 200 * FRAME:
       now += FRAME
       update(request=ButtonRequest.DECEL)
-      if sm.transmitting:
+      if sm.buttons_pressed:
         pressed = now
     self.assertIsNotNone(pressed)
     self.assertGreaterEqual(pressed - released, RELEASE_FLOOR)
 
 
-class TestClu1Copier(unittest.TestCase):
-  GENUINE = bytes([0x00, 0x78, 0x3B, 0x46, 0x5A, 0x11, 0x22, 0x33])
+class TestStockFrames(unittest.TestCase):
+  def test_frames_are_taken_once_oldest_first(self):
+    frames = StockFrames()
+    frames.add([b"1", b"2"])
+    self.assertEqual([b"1", b"2", None], [frames.take() for _ in range(3)])
 
-  def test_idle_sends_nothing(self):
-    self.assertIsNone(Clu1Copier().update(self.GENUINE, 1, CLU1_SW_NONE, 0))
-
-  def test_each_cluster_frame_is_copied_once_while_pressed(self):
-    copier = Clu1Copier()
-    self.assertEqual(CLU1_SW_SET, copier.update(self.GENUINE, 1, CLU1_SW_SET, 0).dat[0] & 0x07)
-    self.assertIsNone(copier.update(self.GENUINE, 1, CLU1_SW_SET, 0))
-    self.assertIsNotNone(copier.update(self.GENUINE, 2, CLU1_SW_SET, 0))
-
-  def test_release_is_copied_then_the_cluster_takes_over(self):
-    copier = Clu1Copier()
-    copier.update(self.GENUINE, 1, 0, 1)
-    sent = [copier.update(self.GENUINE, n, CLU1_SW_NONE, 0) for n in range(2, 7)]
-    released = [m for m in sent if m is not None]
-    self.assertEqual(Clu1Copier.RELEASE_COPIES, len(released))
-    self.assertEqual(sent[:len(released)], released)
-    self.assertTrue(all(m.dat == self.GENUINE for m in released))
+  def test_a_frame_waiting_behind_two_is_dropped(self):
+    frames = StockFrames()
+    frames.add([b"1", b"2", b"3"])
+    self.assertEqual([b"2", b"3", None], [frames.take() for _ in range(3)])
 
 
 class TestCreateClu1(unittest.TestCase):
@@ -393,7 +482,7 @@ class TestCreateClu1(unittest.TestCase):
   def test_only_cruise_bits_change(self):
     msg = create_clu1(self.GENUINE, CLU1_SW_SET, 1)
     self.assertEqual(CLU1, msg.address)
-    self.assertEqual(CanBus.VEHICLE, msg.src)
+    self.assertEqual(CanBus.MAIN, msg.src)
 
     self.assertEqual(CLU1_SW_SET, msg.dat[0] & 0x07)
     self.assertEqual(1, msg.dat[3] & 0x01)

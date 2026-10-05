@@ -45,6 +45,9 @@ class FollowSignalDecoder:
       pressed = self._cyl_pres(dat) > FollowParams.BRAKE_PRESSURE_BAR
       self._pressure_frames = self._pressure_frames + 1 if pressed else 0
 
+  def last_nanos(self, addr: int) -> int | None:
+    return self._nanos.get(addr)
+
   @staticmethod
   def _cyl_pres(esp2: bytes) -> float:
     return (esp2[4] | ((esp2[5] & 0x0F) << 8)) * 0.1

@@ -4,8 +4,8 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.avante_md.avantecan import CLU1, VSM1, VSM1_STALE_NANOS, vsm1_checksum_valid, vsm1_is_normal_state
 from opendbc.car.avante_md.follow.policy import wheel_from_cluster
-from opendbc.car.avante_md.follow.signals import WATCHED as FOLLOW_ADDRS, FollowSignalDecoder, FollowSignals
-from opendbc.car.avante_md.values import CanBus, CarControllerParams, CruiseParams, DBC
+from opendbc.car.avante_md.follow.signals import EMS6, WATCHED as FOLLOW_ADDRS, FollowSignalDecoder, FollowSignals
+from opendbc.car.avante_md.values import CanBus, CarControllerParams, CruiseParams, DBC, ParserBus
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 
@@ -18,6 +18,11 @@ AVANTE_MAX_STEERING_TORQUE_NM = 10.
 AVANTE_MAX_STEERING_EPS_TORQUE_NM = 100.
 AVANTE_FAULT_PERMANENT_FRAMES = 10
 AVANTE_DRIVER_TORQUE_SIGN = -1  # VSM2 driver torque is right-positive; openpilot expects left-positive.
+# The lamps count while EMS6 is as fresh as panda's own lamp check requires.
+AVANTE_EMS6_STALE_NANOS = 100_000_000
+# panda stops relaying for this long after the ESC's VSM1 or the ECM's EMS6 shows up on the sub bus (the harness
+# joined the buses).
+AVANTE_JOINED_NANOS = 50_000_000
 
 
 class MomentaryButtonDoubleClick:
@@ -136,6 +141,9 @@ class CarState(CarStateBase):
     self.vsm1_normal = False
     self.clu1_rx_raw: bytes | None = None
     self.clu1_rx_nanos = 0
+    # every frame received since the previous update, oldest first
+    self.vsm1_new_frames: list[bytes] = []
+    self.clu1_new_frames: list[bytes] = []
     self.can_update_nanos = 0
 
     self.vsm2_fault_count = 0
@@ -157,6 +165,8 @@ class CarState(CarStateBase):
     self.cruise_lamp_set = False
     self.cruise_lamps_valid = False
     self.cruise_precond = False
+    self.cruise_precond_urgent = False
+    self.joined_nanos: int | None = None
 
     self.follow_decoder = FollowSignalDecoder()
     self.follow_signals = FollowSignals()
@@ -164,35 +174,41 @@ class CarState(CarStateBase):
     self.follow_v_user_kph: float | None = None
 
   def update_raw_frames(self, can_packets):
+    self.vsm1_new_frames = []
+    self.clu1_new_frames = []
     for t, frames in can_packets:
       self.can_update_nanos = max(self.can_update_nanos, t)
       for addr, dat, src in frames:
         if len(dat) != 8:
           continue
-        if src == CanBus.VEHICLE:
+        if src == CanBus.MAIN:
           if addr in FOLLOW_ADDRS:
             self.follow_decoder.update_frame(addr, bytes(dat), t)
           if addr == VSM1:
             self.vsm1_rx_raw = bytes(dat)
             self.vsm1_rx_nanos = t
             self.vsm1_normal = vsm1_is_normal_state(self.vsm1_rx_raw)
-        elif src == CanBus.CLUSTER and addr == CLU1:
+            self.vsm1_new_frames.append(self.vsm1_rx_raw)
+        elif src == CanBus.SUB and addr == CLU1:
           self.clu1_rx_raw = bytes(dat)
           self.clu1_rx_nanos = t
+          self.clu1_new_frames.append(self.clu1_rx_raw)
+        elif src == CanBus.SUB and addr in (VSM1, EMS6):
+          self.joined_nanos = t
 
   def update(self, can_parsers) -> structs.CarState:
-    cp_vehicle = can_parsers[Bus.pt]
-    cp_eps = cp_cluster = can_parsers[Bus.adas]
+    cp_main = can_parsers[ParserBus.MAIN]
+    cp_sub = can_parsers[ParserBus.SUB]
     ret = structs.CarState()
 
-    self.is_metric = cp_cluster.vl["CLU1"]["CF_Clu_SPEED_UNIT"] == 0
+    self.is_metric = cp_sub.vl["CLU1"]["CF_Clu_SPEED_UNIT"] == 0
     speed_conv = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
 
     wheel_speeds = (
-      cp_vehicle.vl["TCS5"]["WHEEL_FL"],
-      cp_vehicle.vl["TCS5"]["WHEEL_FR"],
-      cp_vehicle.vl["TCS5"]["WHEEL_RL"],
-      cp_vehicle.vl["TCS5"]["WHEEL_RR"],
+      cp_main.vl["TCS5"]["WHEEL_FL"],
+      cp_main.vl["TCS5"]["WHEEL_FR"],
+      cp_main.vl["TCS5"]["WHEEL_RL"],
+      cp_main.vl["TCS5"]["WHEEL_RR"],
     )
     wheel_speed_spread = max(wheel_speeds) - min(wheel_speeds)
     wheel_speeds_valid = max(wheel_speeds) <= AVANTE_MAX_WHEEL_SPEED_KPH and wheel_speed_spread <= AVANTE_MAX_WHEEL_SPEED_SPREAD_KPH
@@ -205,19 +221,19 @@ class CarState(CarStateBase):
 
     self.parse_wheel_speeds(ret, *wheel_speeds)
     ret.standstill = ret.vEgoRaw < 0.1
-    ret.vEgoCluster = cp_cluster.vl["CLU1"]["CF_Clu_Vanz"] * speed_conv
+    ret.vEgoCluster = cp_sub.vl["CLU1"]["CF_Clu_Vanz"] * speed_conv
 
-    sas_valid = cp_eps.vl["SAS1"]["SAS_Stat"] == AVANTE_VALID_SAS_STAT
+    sas_valid = cp_sub.vl["SAS1"]["SAS_Stat"] == AVANTE_VALID_SAS_STAT
     if sas_valid:
-      self.steering_angle_deg = cp_eps.vl["SAS1"]["SAS_Angle"]
-      ret.steeringRateDeg = cp_eps.vl["SAS1"]["SAS_Speed"]
+      self.steering_angle_deg = cp_sub.vl["SAS1"]["SAS_Angle"]
+      ret.steeringRateDeg = cp_sub.vl["SAS1"]["SAS_Speed"]
     else:
       ret.steeringRateDeg = 0.
     ret.steeringAngleDeg = self.steering_angle_deg
 
-    vsm2_fault = cp_eps.vl["VSM2"]["CF_Mdps_Def"] != 0 or cp_eps.vl["VSM2"]["CF_Mdps_SErr"] != 0
-    steering_torque_nm = cp_eps.vl["VSM2"]["CR_Mdps_StrTq"]
-    steering_torque_eps_nm = cp_eps.vl["VSM2"]["CR_Mdps_OutTq"]
+    vsm2_fault = cp_sub.vl["VSM2"]["CF_Mdps_Def"] != 0 or cp_sub.vl["VSM2"]["CF_Mdps_SErr"] != 0
+    steering_torque_nm = cp_sub.vl["VSM2"]["CR_Mdps_StrTq"]
+    steering_torque_eps_nm = cp_sub.vl["VSM2"]["CR_Mdps_OutTq"]
     vsm2_torque_valid = (abs(steering_torque_nm) <= AVANTE_MAX_STEERING_TORQUE_NM and
                          abs(steering_torque_eps_nm) <= AVANTE_MAX_STEERING_EPS_TORQUE_NM)
     ret.steeringTorque = 0 if vsm2_fault or not vsm2_torque_valid else AVANTE_DRIVER_TORQUE_SIGN * round(steering_torque_nm * 100)
@@ -227,7 +243,7 @@ class CarState(CarStateBase):
     vsm1_stale = self.vsm1_rx_raw is None or (self.can_update_nanos - self.vsm1_rx_nanos) > VSM1_STALE_NANOS
     vsm1_checksum_invalid = not vsm1_stale and not vsm1_checksum_valid(self.vsm1_rx_raw)
 
-    can_valid = cp_vehicle.can_valid and cp_eps.can_valid
+    can_valid = cp_main.can_valid and cp_sub.can_valid
     ret.steerFaultTemporary = (not sas_valid or
                                 vsm2_fault or
                                 not vsm2_torque_valid or
@@ -253,16 +269,16 @@ class CarState(CarStateBase):
     ret.brake = 0
     ret.brakePressed = False
     ret.gasPressed = False
-    ret.parkingBrake = cp_cluster.vl["CLU1"]["CF_Clu_ParkBrakeSw"] != 0
+    ret.parkingBrake = cp_sub.vl["CLU1"]["CF_Clu_ParkBrakeSw"] != 0
 
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(
-      120, cp_cluster.vl["CLU2"]["CF_Clu_TurnSigLh"], cp_cluster.vl["CLU2"]["CF_Clu_TurnSigRh"])
-    ret.doorOpen = bool(cp_cluster.vl["CLU2"]["CF_Clu_DrvDrSw"] or
-                        cp_cluster.vl["CLU2"]["CF_Clu_AstDrSw"])
-    ret.seatbeltUnlatched = cp_cluster.vl["CLU2"]["CF_Clu_DrvSeatBeltSw"] != 0
+      120, cp_sub.vl["CLU2"]["CF_Clu_TurnSigLh"], cp_sub.vl["CLU2"]["CF_Clu_TurnSigRh"])
+    ret.doorOpen = bool(cp_sub.vl["CLU2"]["CF_Clu_DrvDrSw"] or
+                        cp_sub.vl["CLU2"]["CF_Clu_AstDrSw"])
+    ret.seatbeltUnlatched = cp_sub.vl["CLU2"]["CF_Clu_DrvSeatBeltSw"] != 0
 
-    tcu1_cur_gr = int(cp_vehicle.vl["TCU1"]["CUR_GR"])
-    tcu2_cur_gr = int(cp_vehicle.vl["TCU2"]["CUR_GR"])
+    tcu1_cur_gr = int(cp_main.vl["TCU1"]["CUR_GR"])
+    tcu2_cur_gr = int(cp_main.vl["TCU2"]["CUR_GR"])
     tcu1_drive = tcu1_cur_gr == 5
     tcu1_sport = tcu1_cur_gr == 8
     tcu2_forward = 1 <= tcu2_cur_gr <= 6
@@ -298,7 +314,7 @@ class CarState(CarStateBase):
     should_be_active = not unsafe_vehicle_state and not ret.steerFaultTemporary and not ret.steerFaultPermanent
     self.should_be_active = should_be_active
 
-    eco_signal = int(cp_cluster.vl["CLU2"]["CF_Clu_ActiveEcoSW"])
+    eco_signal = int(cp_sub.vl["CLU2"]["CF_Clu_ActiveEcoSW"])
     self.cruise_long_press = self.eco_long.update(eco_signal, self.can_update_nanos)
     if self.eco_long.consumed:
       self.eco_btn.reset()
@@ -307,10 +323,17 @@ class CarState(CarStateBase):
       if eco_double_click:
         self.openpilot_requested = not self.openpilot_requested
 
-    self.cruise_lamp_main = cp_vehicle.vl["EMS6"]["CRUISE_LAMP_M"] != 0
-    self.cruise_lamp_set = cp_vehicle.vl["EMS6"]["CRUISE_LAMP_S"] != 0
-    self.cruise_lamps_valid = can_valid
-    self.cruise_precond = can_valid and not unsafe_vehicle_state
+    self.cruise_lamp_main = cp_main.vl["EMS6"]["CRUISE_LAMP_M"] != 0
+    self.cruise_lamp_set = cp_main.vl["EMS6"]["CRUISE_LAMP_S"] != 0
+    # The lamps need only the ECM's own frame: a quiet sub bus must not hide whether the cruise is on.
+    ems6_nanos = self.follow_decoder.last_nanos(EMS6)
+    self.cruise_lamps_valid = ems6_nanos is not None and self.can_update_nanos - ems6_nanos <= AVANTE_EMS6_STALE_NANOS
+    joined = self.joined_nanos is not None and self.can_update_nanos - self.joined_nanos <= AVANTE_JOINED_NANOS
+    # panda needs the same prerequisites as steering for every button but those that switch the cruise off
+    self.cruise_precond = can_valid and not unsafe_vehicle_state and not ret.steerFaultTemporary and not joined
+    # the driver means to stop, or the ESC is stabilizing the car
+    esc_active = not vsm1_stale and not self.vsm1_normal
+    self.cruise_precond_urgent = ret.parkingBrake or not forward_gear or esc_active
 
     effective_active = should_be_active and self.openpilot_requested
     button_events = []
@@ -327,7 +350,7 @@ class CarState(CarStateBase):
 
   @staticmethod
   def get_can_parsers(CP):
-    vehicle_bus_messages = [
+    main_bus_messages = [
       ("VSM1", 100),
       ("TCS5", 50),
       ("EMS6", 100),
@@ -335,7 +358,7 @@ class CarState(CarStateBase):
       ("TCU2", 100),
     ]
 
-    eps_bus_messages = [
+    sub_bus_messages = [
       ("VSM2", 100),
       ("SAS1", 100),
       ("CLU1", 50),
@@ -343,6 +366,6 @@ class CarState(CarStateBase):
     ]
 
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], vehicle_bus_messages, CanBus.VEHICLE),
-      Bus.adas: CANParser(DBC[CP.carFingerprint][Bus.pt], eps_bus_messages, CanBus.EPS),
+      ParserBus.MAIN: CANParser(DBC[CP.carFingerprint][Bus.pt], main_bus_messages, CanBus.MAIN),
+      ParserBus.SUB: CANParser(DBC[CP.carFingerprint][Bus.pt], sub_bus_messages, CanBus.SUB),
     }

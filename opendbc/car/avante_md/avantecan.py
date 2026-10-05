@@ -1,3 +1,5 @@
+from collections import deque
+
 from opendbc.car.can_definitions import CanData
 from opendbc.car.avante_md.values import CanBus
 
@@ -40,7 +42,7 @@ def create_vsm1(raw_vsm1: bytes, apply_torque: int, enabled: bool) -> CanData:
   dat[2] = 0
   dat[7] = vsm1_checksum(dat)
 
-  return CanData(VSM1, bytes(dat), CanBus.EPS)
+  return CanData(VSM1, bytes(dat), CanBus.SUB)
 
 
 CLU1 = 0x4F0
@@ -54,33 +56,27 @@ def create_clu1(raw_clu1: bytes, sw_state: int, sw_main: int) -> CanData:
   """Copy the cluster's own CLU1 and flip only the cruise switch bits.
 
   Speed, odometer, counter and parity are carried over untouched; re-encoding from signals would
-  put a zeroed speed and odometer on the powertrain bus.
+  put a zeroed speed and odometer on the main bus.
   """
   dat = bytearray(raw_clu1[:8])
 
   dat[0] = (dat[0] & ~0x07) | (sw_state & 0x07)
   dat[3] = (dat[3] & ~0x01) | (sw_main & 0x01)
 
-  return CanData(CLU1, bytes(dat), CanBus.VEHICLE)
+  return CanData(CLU1, bytes(dat), CanBus.MAIN)
 
 
-class Clu1Copier:
-  """Presses a cruise button by copying each new cluster CLU1 once, from the first frame of the press to a few frames
-  after it with the buttons released. panda holds the cluster's own frame back while the copies keep coming, so the
-  powertrain hears CLU1 at the cluster's own rate with only the cruise switch bits changed."""
-  RELEASE_COPIES = 2
+class StockFrames:
+  """Stock frames waiting for their one copy, oldest first. One copy goes out per control frame, and panda holds the
+  stock frames back while the copies keep coming, so the receiver hears each frame once and in order with only
+  openpilot's bits changed. A frame that waits behind more than one other is dropped."""
+  DEPTH = 2
 
   def __init__(self):
-    self._copied_nanos: int | None = None
-    self._release_left = 0
+    self._frames: deque[bytes] = deque(maxlen=self.DEPTH)
 
-  def update(self, raw_clu1: bytes, rx_nanos: int, sw_state: int, sw_main: int) -> CanData | None:
-    pressed = sw_state != CLU1_SW_NONE or sw_main != 0
-    if pressed:
-      self._release_left = self.RELEASE_COPIES
-    if rx_nanos == self._copied_nanos or not (pressed or self._release_left):
-      return None
-    if not pressed:
-      self._release_left -= 1
-    self._copied_nanos = rx_nanos
-    return create_clu1(raw_clu1, sw_state, sw_main)
+  def add(self, frames: list[bytes]) -> None:
+    self._frames.extend(frames)
+
+  def take(self) -> bytes | None:
+    return self._frames.popleft() if self._frames else None

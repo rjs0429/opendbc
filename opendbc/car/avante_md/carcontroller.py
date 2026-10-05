@@ -21,7 +21,8 @@ class CarController(CarControllerBase):
     self.control_ready_stable_last = False
     self.control_ready_start_nanos = 0
     self.cruise = CruiseStateMachine()
-    self.clu1_copier = avantecan.Clu1Copier()
+    self.vsm1_frames = avantecan.StockFrames()
+    self.clu1_frames = avantecan.StockFrames()
     self.follow = FollowController()
     self.follow_command: FollowCommand | None = None
 
@@ -56,17 +57,21 @@ class CarController(CarControllerBase):
                             (now_nanos - self.control_ready_start_nanos) >= AVANTE_CONTROL_READY_STABILIZE_NANOS)
     reset_torque_history = not self.control_ready_stable_last
 
+    # The MDPS hears one copy of each ESC frame, so a new torque goes out with the next ESC frame.
+    self.vsm1_frames.add(CS.vsm1_new_frames)
+    esc_frame = self.vsm1_frames.take()
     apply_torque = 0
     if control_ready_stable:
-      new_torque = round(CC.actuators.torque * self.params.STEER_MAX * self.params.STEER_COMMAND_SIGN)
-      torque_last = 0 if reset_torque_history else self.apply_torque_last
-      apply_torque = apply_driver_steer_torque_limits(new_torque, torque_last,
-                                                      CS.out.steeringTorque, self.params)
-      can_sends.append(avantecan.create_vsm1(CS.vsm1_rx_raw, apply_torque, True))
-    elif control_ready:
-      can_sends.append(avantecan.create_vsm1(CS.vsm1_rx_raw, 0, False))
-    elif CS.vsm1_rx_raw is not None:
-      can_sends.append(CanData(VSM1, CS.vsm1_rx_raw, CanBus.EPS))
+      apply_torque = 0 if reset_torque_history else self.apply_torque_last
+      if esc_frame is not None:
+        new_torque = round(CC.actuators.torque * self.params.STEER_MAX * self.params.STEER_COMMAND_SIGN)
+        apply_torque = apply_driver_steer_torque_limits(new_torque, apply_torque,
+                                                        CS.out.steeringTorque, self.params)
+        can_sends.append(avantecan.create_vsm1(esc_frame, apply_torque, True))
+    elif esc_frame is not None and control_ready:
+      can_sends.append(avantecan.create_vsm1(esc_frame, 0, False))
+    elif esc_frame is not None:
+      can_sends.append(CanData(VSM1, esc_frame, CanBus.SUB))
 
     clu1_fresh = CS.clu1_rx_raw is not None and (now_nanos - CS.clu1_rx_nanos) <= CLU1_STALE_NANOS
     v_cluster = CS.out.vEgoCluster * CV.MS_TO_KPH
@@ -79,14 +84,14 @@ class CarController(CarControllerBase):
     self.cruise.update(now_nanos, CS.cruise_long_press, CS.cruise_lamps_valid, CS.cruise_lamp_main,
                        CS.cruise_lamp_set, v_cluster, CS.cruise_precond, clu1_fresh,
                        brake=signals.brake if signals.valid else None, follow_active=plan.valid, request=request,
-                       coast_requested=plan.valid and plan.coast)
+                       coast_requested=plan.valid and plan.coast, urgent=CS.cruise_precond_urgent)
     self.follow.after_buttons(now_nanos, self.cruise)
     CS.follow_v_user_kph = self.follow.v_user_kph
 
-    if clu1_fresh:
-      clu1 = self.clu1_copier.update(CS.clu1_rx_raw, CS.clu1_rx_nanos, self.cruise.sw_state, self.cruise.sw_main)
-      if clu1 is not None:
-        can_sends.append(clu1)
+    self.clu1_frames.add(CS.clu1_new_frames)
+    cluster_frame = self.clu1_frames.take()
+    if clu1_fresh and cluster_frame is not None:
+      can_sends.append(avantecan.create_clu1(cluster_frame, self.cruise.sw_state, self.cruise.sw_main))
 
     self.apply_torque_last = apply_torque if control_ready_stable else 0
     self.control_ready_last = control_ready

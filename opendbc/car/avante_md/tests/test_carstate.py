@@ -2,12 +2,14 @@
 import unittest
 from collections import defaultdict
 
-from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.can import CANPacker
+from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.avante_md.avantecan import CLU1, VSM1, VSM1_STALE_NANOS, vsm1_checksum
 from opendbc.car.avante_md.carstate import AVANTE_FAULT_PERMANENT_FRAMES, CarState, MomentaryButtonDoubleClick
+from opendbc.car.avante_md.follow.signals import EMS6
 from opendbc.car.avante_md.values import CruiseParams
 from opendbc.car.avante_md.interface import CarInterface
-from opendbc.car.avante_md.values import CAR, CanBus
+from opendbc.car.avante_md.values import AVANTE_MD_DBC, CAR, CanBus, ParserBus
 from opendbc.car.common.conversions import Conversions as CV
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -31,43 +33,51 @@ def normal_vsm1():
   return bytes(dat)
 
 
+def esc_active_vsm1():
+  """The ESC asking the MDPS for torque while it stabilizes the car."""
+  dat = bytearray(8)
+  dat[0], dat[1] = 0x10, 0x18
+  dat[7] = vsm1_checksum(dat)
+  return bytes(dat)
+
+
 class TestAvanteMdCarState(unittest.TestCase):
   def setUp(self):
     CP = CarInterface.get_params(CAR.AVANTE_MD_2012, gen_empty_fingerprint(), [], False, False, False)
     self.CS = CarState(CP)
-    self.vehicle = nested_vl()
-    self.eps = self.cluster = nested_vl()
+    self.main = nested_vl()
+    self.sub = nested_vl()
     self.parsers = {
-      Bus.pt: FakeCANParser(self.vehicle),
-      Bus.adas: FakeCANParser(self.eps),
+      ParserBus.MAIN: FakeCANParser(self.main),
+      ParserBus.SUB: FakeCANParser(self.sub),
     }
     self.nanos = 0
     self._set_normal_signals()
 
   def _set_normal_signals(self):
-    self.cluster["CLU1"]["CF_Clu_SPEED_UNIT"] = 0
-    self.cluster["CLU1"]["CF_Clu_Vanz"] = 30
-    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
-    self.cluster["CLU2"]["CF_Clu_DrvDrSw"] = 0
-    self.cluster["CLU2"]["CF_Clu_AstDrSw"] = 0
-    self.cluster["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0  # 0 = latched per safety spec
-    self.vehicle["TCU1"]["CUR_GR"] = 5   # drive
-    self.vehicle["TCU2"]["CUR_GR"] = 1   # drive gear 1
+    self.sub["CLU1"]["CF_Clu_SPEED_UNIT"] = 0
+    self.sub["CLU1"]["CF_Clu_Vanz"] = 30
+    self.sub["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
+    self.sub["CLU2"]["CF_Clu_DrvDrSw"] = 0
+    self.sub["CLU2"]["CF_Clu_AstDrSw"] = 0
+    self.sub["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0  # 0 = latched per safety spec
+    self.main["TCU1"]["CUR_GR"] = 5   # drive
+    self.main["TCU2"]["CUR_GR"] = 1   # drive gear 1
 
     for signal in ("WHEEL_FL", "WHEEL_FR", "WHEEL_RL", "WHEEL_RR"):
-      self.vehicle["TCS5"][signal] = 30
+      self.main["TCS5"][signal] = 30
 
-    self.eps["SAS1"]["SAS_Stat"] = 7
-    self.eps["SAS1"]["SAS_Angle"] = 0
-    self.eps["SAS1"]["SAS_Speed"] = 0
-    self.eps["VSM2"]["CF_Mdps_Def"] = 0
-    self.eps["VSM2"]["CF_Mdps_SErr"] = 0
-    self.eps["VSM2"]["CR_Mdps_StrTq"] = 0
-    self.eps["VSM2"]["CR_Mdps_OutTq"] = 0
+    self.sub["SAS1"]["SAS_Stat"] = 7
+    self.sub["SAS1"]["SAS_Angle"] = 0
+    self.sub["SAS1"]["SAS_Speed"] = 0
+    self.sub["VSM2"]["CF_Mdps_Def"] = 0
+    self.sub["VSM2"]["CF_Mdps_SErr"] = 0
+    self.sub["VSM2"]["CR_Mdps_StrTq"] = 0
+    self.sub["VSM2"]["CR_Mdps_OutTq"] = 0
 
   def _update(self):
     self.nanos += 10_000_000  # 10 ms
-    self.CS.update_raw_frames([(self.nanos, [(VSM1, normal_vsm1(), CanBus.VEHICLE)])])
+    self.CS.update_raw_frames([(self.nanos, [(VSM1, normal_vsm1(), CanBus.MAIN)])])
     return self.CS.update(self.parsers)
 
   def _update_no_vsm1(self):
@@ -78,31 +88,31 @@ class TestAvanteMdCarState(unittest.TestCase):
   def _eco_double_click(self):
     D = MomentaryButtonDoubleClick.DEBOUNCE_FRAMES
     for _ in range(D):
-      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+      self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
       self._update()
     for _ in range(D):
-      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
+      self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
       self._update()
     ret = None
     for _ in range(D):
-      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+      self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
       ret = self._update()
     return ret
 
   def _eco_hold(self, nanos):
     D = MomentaryButtonDoubleClick.DEBOUNCE_FRAMES
     for _ in range(D):
-      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+      self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
       self._update()
 
     long_press = False
-    self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
+    self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
     end = self.nanos + nanos
     while self.nanos < end:
       self._update()
       long_press |= self.CS.cruise_long_press
 
-    self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+    self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
     for _ in range(D + 1):
       self._update()
       long_press |= self.CS.cruise_long_press
@@ -165,9 +175,9 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_eco_single_click_does_not_disable(self):
     D = MomentaryButtonDoubleClick.DEBOUNCE_FRAMES
     for _ in range(D):
-      self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
+      self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
       self._update()
-    self.cluster["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
+    self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
     ret = self._update()
 
     self.assertTrue(self.CS.openpilot_requested)
@@ -213,7 +223,7 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_cancel_event_when_unsafe_state_entered(self):
     self._update()  # default request enables
 
-    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.sub["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     ret = self._update()
 
     self.assertFalse(self.CS.lat_active)
@@ -224,7 +234,7 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_cancel_event_fires_only_once_per_transition(self):
     self._update()  # default request enables
 
-    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.sub["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     self._update()  # cancel
 
     ret = self._update()  # still unsafe
@@ -235,7 +245,7 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_cancel_on_temporary_steer_fault(self):
     self._update()  # default request enables
 
-    self.eps["SAS1"]["SAS_Stat"] = 0
+    self.sub["SAS1"]["SAS_Stat"] = 0
     ret = self._update()
 
     self.assertFalse(self.CS.lat_active)
@@ -253,7 +263,7 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_eco_stays_armed_on_unsafe_condition(self):
     self._update()  # default request enables
 
-    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.sub["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     self._update()  # cancel, openpilot_requested stays armed
 
     self.assertTrue(self.CS.openpilot_requested)
@@ -261,10 +271,10 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_eco_reactivates_after_unsafe_clears(self):
     self._update()  # default request enables
 
-    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.sub["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     self._update()  # cancel
 
-    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
+    self.sub["CLU1"]["CF_Clu_ParkBrakeSw"] = 0
     ret = self._update()  # conditions safe, openpilot_requested=True
 
     self.assertTrue(self.CS.lat_active)
@@ -272,7 +282,7 @@ class TestAvanteMdCarState(unittest.TestCase):
     self.assertFalse(ret.buttonEvents)
 
   def test_no_enable_while_unsafe_state(self):
-    self.cluster["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
+    self.sub["CLU1"]["CF_Clu_ParkBrakeSw"] = 1
     ret = self._update()
 
     self.assertFalse(self.CS.lat_active)
@@ -281,15 +291,15 @@ class TestAvanteMdCarState(unittest.TestCase):
   # ── Gear detection ────────────────────────────────────────────────────────────
 
   def test_gear_drive_requires_tcu1_and_tcu2_both(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 5
-    self.vehicle["TCU2"]["CUR_GR"] = 3
+    self.main["TCU1"]["CUR_GR"] = 5
+    self.main["TCU2"]["CUR_GR"] = 3
     ret = self._update()
     self.assertEqual(GearShifter.drive, ret.gearShifter)
     self.assertTrue(self.CS.should_be_active)
 
   def test_gear_sport_is_drivable(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 8
-    self.vehicle["TCU2"]["CUR_GR"] = 3
+    self.main["TCU1"]["CUR_GR"] = 8
+    self.main["TCU2"]["CUR_GR"] = 3
     ret = self._update()
     self.assertEqual(GearShifter.sport, ret.gearShifter)
     self.assertTrue(self.CS.should_be_active)
@@ -297,62 +307,62 @@ class TestAvanteMdCarState(unittest.TestCase):
     assert GearShifter.sport in CarInterface.DRIVABLE_GEARS
 
   def test_gear_sport_every_forward_gear_stays_active(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 5
+    self.main["TCU1"]["CUR_GR"] = 5
     self._update()
     self.assertTrue(self.CS.lat_active)
-    self.vehicle["TCU1"]["CUR_GR"] = 8
+    self.main["TCU1"]["CUR_GR"] = 8
     for gear in (1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1):
-      self.vehicle["TCU2"]["CUR_GR"] = gear
+      self.main["TCU2"]["CUR_GR"] = gear
       ret = self._update()
       self.assertEqual(GearShifter.sport, ret.gearShifter)
       self.assertTrue(self.CS.lat_active)
       self.assertEqual(0, len(ret.buttonEvents))
 
   def test_gear_sport_requires_forward_tcu2_gear(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 8
-    self.vehicle["TCU2"]["CUR_GR"] = 0
+    self.main["TCU1"]["CUR_GR"] = 8
+    self.main["TCU2"]["CUR_GR"] = 0
     ret = self._update()
     self.assertEqual(GearShifter.unknown, ret.gearShifter)
     self.assertFalse(self.CS.lat_active)
 
   def test_gear_not_drive_when_tcu1_not_5(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 3  # not drive
-    self.vehicle["TCU2"]["CUR_GR"] = 3
+    self.main["TCU1"]["CUR_GR"] = 3  # not drive
+    self.main["TCU2"]["CUR_GR"] = 3
     ret = self._update()
     self.assertNotEqual(GearShifter.drive, ret.gearShifter)
     self.assertFalse(self.CS.lat_active)
 
   def test_gear_not_drive_when_tcu2_out_of_range(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 5
-    self.vehicle["TCU2"]["CUR_GR"] = 7  # out of 1..6
+    self.main["TCU1"]["CUR_GR"] = 5
+    self.main["TCU2"]["CUR_GR"] = 7  # out of 1..6
     ret = self._update()
     self.assertNotEqual(GearShifter.drive, ret.gearShifter)
     self.assertFalse(self.CS.lat_active)
 
   def test_gear_reverse_from_tcu2(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 7
-    self.vehicle["TCU2"]["CUR_GR"] = 14
+    self.main["TCU1"]["CUR_GR"] = 7
+    self.main["TCU2"]["CUR_GR"] = 14
     ret = self._update()
     self.assertEqual(GearShifter.reverse, ret.gearShifter)
     self.assertFalse(self.CS.lat_active)
 
   def test_gear_park_from_tcu1_and_tcu2(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 0
-    self.vehicle["TCU2"]["CUR_GR"] = 0
+    self.main["TCU1"]["CUR_GR"] = 0
+    self.main["TCU2"]["CUR_GR"] = 0
     ret = self._update()
     self.assertEqual(GearShifter.park, ret.gearShifter)
     self.assertFalse(self.CS.lat_active)
 
   def test_gear_neutral_from_tcu1_and_tcu2(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 6
-    self.vehicle["TCU2"]["CUR_GR"] = 0
+    self.main["TCU1"]["CUR_GR"] = 6
+    self.main["TCU2"]["CUR_GR"] = 0
     ret = self._update()
     self.assertEqual(GearShifter.neutral, ret.gearShifter)
     self.assertFalse(self.CS.lat_active)
 
   def test_gear_unknown_falls_through(self):
-    self.vehicle["TCU1"]["CUR_GR"] = 3
-    self.vehicle["TCU2"]["CUR_GR"] = 0
+    self.main["TCU1"]["CUR_GR"] = 3
+    self.main["TCU2"]["CUR_GR"] = 0
     ret = self._update()
     self.assertEqual(GearShifter.unknown, ret.gearShifter)
     self.assertFalse(self.CS.lat_active)
@@ -360,13 +370,13 @@ class TestAvanteMdCarState(unittest.TestCase):
   # ── Seatbelt polarity ─────────────────────────────────────────────────────────
 
   def test_seatbelt_unlatched_when_signal_nonzero(self):
-    self.cluster["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 1
+    self.sub["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 1
     ret = self._update()
     self.assertTrue(ret.seatbeltUnlatched)
     self.assertFalse(self.CS.lat_active)
 
   def test_seatbelt_latched_when_signal_zero(self):
-    self.cluster["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0
+    self.sub["CLU2"]["CF_Clu_DrvSeatBeltSw"] = 0
     ret = self._update()
     self.assertFalse(ret.seatbeltUnlatched)
 
@@ -376,19 +386,19 @@ class TestAvanteMdCarState(unittest.TestCase):
 
   def test_steering_torque_positive_raw_maps_to_negative_output(self):
     # 5.0 Nm right-turn hardware signal → openpilot must report negative
-    self.eps["VSM2"]["CR_Mdps_StrTq"] = 5.0
+    self.sub["VSM2"]["CR_Mdps_StrTq"] = 5.0
     ret = self._update()
     self.assertEqual(-500, ret.steeringTorque)
 
   def test_steering_torque_negative_raw_maps_to_positive_output(self):
     # -5.0 Nm left-turn hardware signal → openpilot must report positive
-    self.eps["VSM2"]["CR_Mdps_StrTq"] = -5.0
+    self.sub["VSM2"]["CR_Mdps_StrTq"] = -5.0
     ret = self._update()
     self.assertEqual(500, ret.steeringTorque)
 
   def test_steering_pressed_uses_absolute_value_of_corrected_torque(self):
     # steeringPressed threshold is 150 (1.5 Nm); sign inversion must not break it
-    self.eps["VSM2"]["CR_Mdps_StrTq"] = 2.0   # 200 raw units after sign flip
+    self.sub["VSM2"]["CR_Mdps_StrTq"] = 2.0   # 200 raw units after sign flip
     ret = self._update()
     # Need to call _update multiple times to clear the hysteresis filter
     for _ in range(5):
@@ -422,79 +432,150 @@ class TestAvanteMdCarState(unittest.TestCase):
 
   # ── Bus sources ───────────────────────────────────────────────────────────────
 
-  def test_cluster_frame_is_taken_from_the_cluster_bus(self):
+  def test_cruise_waits_for_the_steering_prerequisites(self):
+    self._update()
+    self.assertTrue(self.CS.cruise_precond)
+    self.sub["VSM2"]["CF_Mdps_Def"] = 1
+    self._update()
+    self.assertFalse(self.CS.cruise_precond)
+
+  def test_cruise_lamps_need_only_the_ecm_frame(self):
+    self.CS.update_raw_frames([(self.nanos + 10_000_000, [(EMS6, bytes(8), CanBus.MAIN), (VSM1, normal_vsm1(), CanBus.MAIN)])])
+    self.nanos += 10_000_000
+    self.parsers[ParserBus.SUB].can_valid = False
+    self.CS.update(self.parsers)
+    self.assertTrue(self.CS.cruise_lamps_valid)
+    self.assertFalse(self.CS.cruise_precond)
+    for _ in range(11):
+      self._update()
+    self.assertFalse(self.CS.cruise_lamps_valid)
+
+  def test_joined_buses_break_the_cruise_prerequisites(self):
+    """The ESC's VSM1 or the ECM's EMS6 on the sub bus, as panda reads it."""
+    for addr, dat in ((VSM1, normal_vsm1()), (EMS6, bytes(8))):
+      with self.subTest(addr=hex(addr)):
+        self.setUp()
+        self._update()
+        self.assertTrue(self.CS.cruise_precond)
+        self.nanos += 10_000_000
+        self.CS.update_raw_frames([(self.nanos, [(VSM1, normal_vsm1(), CanBus.MAIN), (addr, dat, CanBus.SUB)])])
+        self.CS.update(self.parsers)
+        self.assertFalse(self.CS.cruise_precond)
+        for _ in range(6):
+          self._update()
+        self.assertTrue(self.CS.cruise_precond)
+
+  def test_urgent_cruise_causes(self):
+    self._update()
+    self.assertFalse(self.CS.cruise_precond_urgent)
+    for sig, bus, value in (("CF_Clu_ParkBrakeSw", "CLU1", 1), ("CUR_GR", "TCU1", 6)):
+      with self.subTest(sig=sig):
+        self.setUp()
+        (self.sub if bus.startswith("CLU") else self.main)[bus][sig] = value
+        self._update()
+        self.assertTrue(self.CS.cruise_precond_urgent)
+    for sig in ("CF_Clu_DrvSeatBeltSw", "CF_Clu_DrvDrSw"):
+      with self.subTest(sig=sig):
+        self.setUp()
+        self.sub["CLU2"][sig] = 1
+        self._update()
+        self.assertFalse(self.CS.cruise_precond)
+        self.assertFalse(self.CS.cruise_precond_urgent)
+
+  def test_esc_stabilizing_the_car_is_urgent_while_its_frame_is_fresh(self):
+    self._update()
+    self.nanos += 10_000_000
+    self.CS.update_raw_frames([(self.nanos, [(VSM1, esc_active_vsm1(), CanBus.MAIN)])])
+    self.CS.update(self.parsers)
+    self.assertFalse(self.CS.cruise_precond)
+    self.assertTrue(self.CS.cruise_precond_urgent)
+    while self.nanos - self.CS.vsm1_rx_nanos <= VSM1_STALE_NANOS:
+      self._update_no_vsm1()
+    self.assertFalse(self.CS.cruise_precond)
+    self.assertFalse(self.CS.cruise_precond_urgent)
+
+  def test_every_new_frame_is_kept_in_order(self):
+    first, second = normal_vsm1(), bytes([0x00, 0x08, 0, 0, 0, 0, 0x01, 0x09])
     clu1 = bytes([0x00, 0x78, 0x3B, 0x46, 0x5A, 0x11, 0x22, 0x33])
-    self.CS.update_raw_frames([(1, [(CLU1, clu1, CanBus.VEHICLE), (VSM1, normal_vsm1(), CanBus.CLUSTER)])])
+    self.CS.update_raw_frames([(1, [(VSM1, first, CanBus.MAIN), (CLU1, clu1, CanBus.SUB)]), (2, [(VSM1, second, CanBus.MAIN)])])
+    self.assertEqual([first, second], self.CS.vsm1_new_frames)
+    self.assertEqual([clu1], self.CS.clu1_new_frames)
+    self.CS.update_raw_frames([(3, [])])
+    self.assertEqual(([], []), (self.CS.vsm1_new_frames, self.CS.clu1_new_frames))
+
+  def test_cluster_frame_is_taken_from_the_sub_bus(self):
+    clu1 = bytes([0x00, 0x78, 0x3B, 0x46, 0x5A, 0x11, 0x22, 0x33])
+    self.CS.update_raw_frames([(1, [(CLU1, clu1, CanBus.MAIN), (VSM1, normal_vsm1(), CanBus.SUB)])])
     self.assertIsNone(self.CS.clu1_rx_raw)
     self.assertIsNone(self.CS.vsm1_rx_raw)
 
-    self.CS.update_raw_frames([(2, [(CLU1, clu1, CanBus.CLUSTER), (VSM1, normal_vsm1(), CanBus.VEHICLE)])])
+    self.CS.update_raw_frames([(2, [(CLU1, clu1, CanBus.SUB), (VSM1, normal_vsm1(), CanBus.MAIN)])])
     self.assertEqual(clu1, self.CS.clu1_rx_raw)
     self.assertEqual(2, self.CS.clu1_rx_nanos)
     self.assertEqual(normal_vsm1(), self.CS.vsm1_rx_raw)
 
-  def test_cluster_values_come_from_the_cluster_bus(self):
-    self.cluster["CLU1"]["CF_Clu_Vanz"] = 55
-    self.cluster["CLU2"]["CF_Clu_TurnSigLh"] = 1
+  def test_cluster_values_come_from_the_sub_bus(self):
+    self.sub["CLU1"]["CF_Clu_Vanz"] = 55
+    self.sub["CLU2"]["CF_Clu_TurnSigLh"] = 1
     ret = self._update()
     self.assertTrue(self.CS.is_metric)
     self.assertAlmostEqual(55 * CV.KPH_TO_MS, ret.vEgoCluster, places=5)
     self.assertTrue(ret.leftBlinker)
 
-    self.cluster["CLU1"]["CF_Clu_SPEED_UNIT"] = 1
+    self.sub["CLU1"]["CF_Clu_SPEED_UNIT"] = 1
     ret = self._update()
     self.assertFalse(self.CS.is_metric)
     self.assertAlmostEqual(55 * CV.MPH_TO_MS, ret.vEgoCluster, places=5)
 
-  def test_cluster_signals_are_parsed_on_the_cluster_bus(self):
+  def test_cluster_signals_are_parsed_on_the_sub_bus(self):
     parsers = CarState.get_can_parsers(self.CS.CP)
     for msg in ("CLU1", "CLU2"):
       with self.subTest(msg=msg):
-        self.assertEqual([CanBus.CLUSTER], [p.bus for p in parsers.values() if msg in p.vl])
+        self.assertEqual([CanBus.SUB], [p.bus for p in parsers.values() if msg in p.vl])
 
   # ── Permanent fault latch ─────────────────────────────────────────────────────
 
   def test_vsm2_fault_latches_steer_fault_permanent_after_10_frames(self):
-    self.eps["VSM2"]["CF_Mdps_Def"] = 1
+    self.sub["VSM2"]["CF_Mdps_Def"] = 1
     for _ in range(AVANTE_FAULT_PERMANENT_FRAMES):
       ret = self._update()
 
     self.assertTrue(ret.steerFaultPermanent)
 
   def test_permanent_fault_does_not_latch_before_threshold(self):
-    self.eps["VSM2"]["CF_Mdps_Def"] = 1
+    self.sub["VSM2"]["CF_Mdps_Def"] = 1
     for _ in range(AVANTE_FAULT_PERMANENT_FRAMES - 1):
       ret = self._update()
 
     self.assertFalse(ret.steerFaultPermanent)
 
   def test_permanent_fault_latches_and_persists_after_fault_clears(self):
-    self.eps["VSM2"]["CF_Mdps_Def"] = 1
+    self.sub["VSM2"]["CF_Mdps_Def"] = 1
     for _ in range(AVANTE_FAULT_PERMANENT_FRAMES):
       self._update()
 
-    self.eps["VSM2"]["CF_Mdps_Def"] = 0
+    self.sub["VSM2"]["CF_Mdps_Def"] = 0
     for _ in range(AVANTE_FAULT_PERMANENT_FRAMES):
       ret = self._update()
 
     self.assertTrue(ret.steerFaultPermanent)
 
   def test_startup_can_invalid_does_not_latch_until_valid_seen(self):
-    self.parsers[Bus.pt].can_valid = False
-    self.parsers[Bus.adas].can_valid = False
+    self.parsers[ParserBus.MAIN].can_valid = False
+    self.parsers[ParserBus.SUB].can_valid = False
     for _ in range(AVANTE_FAULT_PERMANENT_FRAMES * 2):
       ret = self._update()
 
     self.assertFalse(ret.steerFaultPermanent)
     self.assertFalse(self.CS.can_valid_seen_once)
 
-    self.parsers[Bus.pt].can_valid = True
-    self.parsers[Bus.adas].can_valid = True
+    self.parsers[ParserBus.MAIN].can_valid = True
+    self.parsers[ParserBus.SUB].can_valid = True
     ret = self._update()
     self.assertFalse(ret.steerFaultPermanent)
     self.assertTrue(self.CS.can_valid_seen_once)
 
-    self.parsers[Bus.pt].can_valid = False
+    self.parsers[ParserBus.MAIN].can_valid = False
     for _ in range(AVANTE_FAULT_PERMANENT_FRAMES):
       ret = self._update()
 
@@ -518,6 +599,41 @@ class TestAvanteMdCarState(unittest.TestCase):
     self.assertFalse(ret.cruiseState.enabled)
     self.assertAlmostEqual(80. * CV.KPH_TO_MS, ret.cruiseState.speedCluster, places=5)
     self.assertAlmostEqual(wheel_from_cluster(80.) * CV.KPH_TO_MS, ret.cruiseState.speed, places=5)
+
+
+class TestAvanteMdBuses(unittest.TestCase):
+  def test_each_message_is_read_from_its_bus(self):
+    """Through the real parsers, with every message also on the other bus carrying other values."""
+    CP = CarInterface.get_params(CAR.AVANTE_MD_2012, gen_empty_fingerprint(), [], False, False, False)
+    CI = CarInterface(CP)
+    packer = CANPacker(AVANTE_MD_DBC)
+    main = {
+      "TCS5": ({"WHEEL_FL": 60, "WHEEL_FR": 60, "WHEEL_RL": 60, "WHEEL_RR": 60},
+               {"WHEEL_FL": 0, "WHEEL_FR": 0, "WHEEL_RL": 0, "WHEEL_RR": 0}),
+      "TCU1": ({"CUR_GR": 5}, {"CUR_GR": 0}),
+      "TCU2": ({"CUR_GR": 3}, {"CUR_GR": 0}),
+      "EMS6": ({"CRUISE_LAMP_M": 1}, {"CRUISE_LAMP_M": 0}),
+    }
+    sub = {
+      "CLU1": ({"CF_Clu_Vanz": 55, "CF_Clu_ParkBrakeSw": 1}, {"CF_Clu_Vanz": 30, "CF_Clu_ParkBrakeSw": 0}),
+      "CLU2": ({"CF_Clu_TurnSigLh": 1}, {"CF_Clu_TurnSigLh": 0}),
+      "SAS1": ({"SAS_Stat": 7, "SAS_Angle": 12}, {"SAS_Stat": 7, "SAS_Angle": -40}),
+    }
+    frames = []
+    for msgs, bus, other in ((main, CanBus.MAIN, CanBus.SUB), (sub, CanBus.SUB, CanBus.MAIN)):
+      for name, (values, decoy) in msgs.items():
+        frames.append(packer.make_can_msg(name, bus, values))
+        frames.append(packer.make_can_msg(name, other, decoy))
+
+    for i in range(1, 4):
+      ret = CI.update([(i * 10_000_000, frames)])
+    self.assertAlmostEqual(55 * CV.KPH_TO_MS, ret.vEgoCluster, places=3)
+    self.assertAlmostEqual(60 * CV.KPH_TO_MS, ret.vEgoRaw, delta=0.5)
+    self.assertEqual(GearShifter.drive, ret.gearShifter)
+    self.assertTrue(ret.parkingBrake)
+    self.assertTrue(ret.leftBlinker)
+    self.assertEqual(12, ret.steeringAngleDeg)
+    self.assertTrue(CI.CS.cruise_lamp_main)
 
 
 if __name__ == "__main__":

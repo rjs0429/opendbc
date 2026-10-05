@@ -6,12 +6,24 @@ from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 
+# openpilot's own bits in a copy; every other bit must equal the stock frame
+VSM1_OWN = {0: 0xFF, 1: 0xFF, 2: 0x01, 7: 0xFF}  # torque request, act, mode, defect flag, checksum
+CLU1_OWN = {0: 0x07, 3: 0x01}  # CF_Clu_CruiseSwState, CF_Clu_CruiseSwMain
+RELAY_HISTORY = 8
+
+
+def kept_bits(own):
+  for byte in range(8):
+    for bit in range(8):
+      if not own.get(byte, 0) & (1 << bit):
+        yield byte, bit
+
 
 class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest):
   TX_MSGS = [[0x164, 2], [0x4F0, 0]]
   STANDSTILL_THRESHOLD = 0.1
   RELAY_MALFUNCTION_ADDRS = {}
-  FWD_BLACKLISTED_ADDRS = {2: [0x164]}
+  FWD_BLACKLISTED_ADDRS = {2: [0x164, 0x260]}
 
   MAX_RATE_UP = 800
   MAX_RATE_DOWN = 800
@@ -29,7 +41,8 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self._tcu2_cnt = 0
     self._clu1_cnt = 0
     self._clu2_cnt = 0
-    self._vsm1_rx_cnt = 0   # vehicle-side VSM1 (bus 0), max_counter=15
+    self._ems6_cnt = 0      # EMS6, max_counter=3
+    self._vsm1_rx_cnt = 0   # the ESC's VSM1 (main bus), max_counter=15
     self._vsm2_cnt = 0      # VSM2, max_counter=15
     self._sas1_cnt = 0      # SAS1, max_counter=15
 
@@ -51,7 +64,21 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
       self._auto_tx_time_us += 8_000
       self.safety.set_timer(self._auto_tx_time_us)
       self._set_prereqs_normal()
+      self._copy_newest_esc_frame(msg)
     return super()._tx(msg)
+
+  def _newest_esc_cnt(self):
+    return (self._vsm1_rx_cnt - 1) % 16
+
+  def _copy_newest_esc_frame(self, msg):
+    """Point an openpilot VSM1 at the ESC frame just received, as the car controller does."""
+    if msg.addr == 0x164 and msg.bus == 2:
+      dat = [msg.data[i] for i in range(8)]
+      checksum_valid = dat[7] == self._vsm_xor_checksum(dat)
+      dat[6] = (dat[6] & 0xF0) | self._newest_esc_cnt()
+      msg.data[6] = dat[6]
+      if checksum_valid:
+        msg.data[7] = self._vsm_xor_checksum(dat)
 
   def _set_prev_torque(self, t):
     self._prev_torque = t
@@ -93,16 +120,15 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
 
   def _vsm1_msg(self, torque, steer_req=1, bus=2, ctr_mode=None,
                 def_flag=0, bad_checksum=False, cnt=None):
-    """VSM1: openpilot steering command or vehicle VSM1 snapshot.
+    """VSM1: openpilot steering command or a frame of the ESC's own.
 
-    cnt: explicit counter value; if None, defaults to 7 (only matters for
-         bus-0 RX frames where the rx_check counter is validated).
+    cnt: explicit counter value; if None, the counter of the newest ESC frame, so an openpilot VSM1 is its copy.
     """
     raw = int(torque) + 2048
     if ctr_mode is None:
       ctr_mode = 2 if steer_req else 0
     if cnt is None:
-      cnt = 7
+      cnt = self._newest_esc_cnt()
     dat = bytearray(8)
     dat[0] = raw & 0xFF
     dat[1] = ((raw >> 8) & 0xF) | ((1 if steer_req else 0) << 4) | (ctr_mode << 5)
@@ -113,8 +139,8 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
       dat[7] ^= 0xFF
     return common.make_msg(bus, 0x164, 8, bytes(dat))
 
-  def _vsm1_vehicle_msg(self, torque=0, steer_req=0, ctr_mode=0, def_flag=0):
-    """Vehicle-side VSM1 (bus 0) in normal/idle state; uses incrementing counter."""
+  def _esc_vsm1_msg(self, torque=0, steer_req=0, ctr_mode=0, def_flag=0):
+    """The ESC's VSM1 (main bus) in its idle state; uses an incrementing counter."""
     cnt = self._vsm1_rx_cnt
     self._vsm1_rx_cnt = (self._vsm1_rx_cnt + 1) % 16
     return self._vsm1_msg(torque, steer_req=steer_req, bus=0,
@@ -257,19 +283,37 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     dat[7] = 0x33
     return bytearray(dat)
 
+  def _ems6_msg(self, main=False, engaged=False, bad_checksum=False, glow=False):
+    """The ECM's cruise lamps, with its counter and nibble-sum checksum."""
+    dat = [0] * 8
+    dat[3] = (0x01 if glow else 0) | (0x02 if main else 0) | (0x04 if engaged else 0)
+    dat[7] = self._ems6_cnt << 4
+    self._ems6_cnt = (self._ems6_cnt + 1) % 4
+    nibbles = sum((b & 0xF) + (b >> 4) for b in dat)
+    dat[7] |= ((16 - nibbles % 16) % 16) ^ (1 if bad_checksum else 0)
+    return common.make_msg(0, 0x260, 8, bytes(dat))
+
   def _cruise_rx(self, speed_ms=16.7, gear_drive=True, door_open=False, seatbelt_unlatched=False,
-                 dt_us=20_000, clu2=True):
-    """Advance time, refresh the messages the cruise gate reads, return the genuine CLU1."""
+                 dt_us=20_000, clu2=True, main_lamp=False):
+    """Advance time, refresh every prerequisite with the given vehicle state and the ECM's main lamp (None sends no
+    lamp frame), return the genuine CLU1."""
     self._refresh_prereqs_on_tx = False
+    if not self._prereqs_stabilized:
+      self._set_prereqs_normal_and_stabilized(self._auto_tx_time_us)
     self._auto_tx_time_us += dt_us
     self.safety.set_timer(self._auto_tx_time_us)
 
+    for msg in (self._esc_vsm1_msg(), self._tcs1_msg(), self._esp2_msg(), self._whl_pul_msg(),
+                self._vsm2_msg(torque=-self._last_driver_torque), self._sas1_msg(), self._mdps1_msg()):
+      self.safety.safety_rx_hook(msg)
     for _ in range(6):
       self.safety.safety_rx_hook(self._tcs5_msg(speed_kph=speed_ms))
     self.safety.safety_rx_hook(self._tcu1_msg(gear_disp=5 if gear_drive else 0))
     self.safety.safety_rx_hook(self._tcu2_msg(gear=1 if gear_drive else 0))
     if clu2:
       self.safety.safety_rx_hook(self._clu2_msg(door_open=door_open, seatbelt_unlatched=seatbelt_unlatched))
+    if main_lamp is not None:
+      self.safety.safety_rx_hook(self._ems6_msg(main=main_lamp))
 
     payload = self._clu1_payload()
     self.safety.safety_rx_hook(common.make_msg(2, 0x4F0, 8, bytes(payload)))
@@ -285,6 +329,19 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
   def _cruise_tx(self, sw_state=0, sw_main=0, **kwargs):
     payload = self._cruise_rx(**kwargs)
     return self._tx(self._clu1_tx_msg(payload, sw_state, sw_main))
+
+  def _vsm1_copy(self, dat):
+    dat = list(dat)
+    dat[7] = self._vsm_xor_checksum(dat)
+    return common.make_msg(2, 0x164, 8, bytes(dat))
+
+  def _esc_frames(self, n, t, dt=10_000):
+    """n more ESC frames, with the other prerequisites, dt apart after t; returns the time of the last one."""
+    for _ in range(n):
+      t += dt
+      self.safety.set_timer(t)
+      self._set_prereqs_normal()
+    return t
 
   # ── CLU1 cruise switch TX ─────────────────────────────────────────────────
 
@@ -349,18 +406,21 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
       with self.subTest(**kwargs):
         self.assertFalse(self._cruise_tx(sw_state=1, **kwargs))
 
-  def test_cruise_cancel_allowed_in_any_state(self):
-    self.assertTrue(self._cruise_tx(sw_state=4, speed_ms=0.0, gear_drive=False, door_open=True))
+  def test_cruise_cancel_needs_no_prerequisites(self):
+    for kwargs in ({'speed_ms': 0.0}, {'gear_drive': False}, {'door_open': True}, {'seatbelt_unlatched': True}):
+      with self.subTest(**kwargs):
+        self.assertTrue(self._cruise_tx(sw_state=4, **kwargs))
 
   def test_cruise_set_allowed_across_its_speed_range(self):
-    for speed_ms in (10.0, 36.0):
+    for speed_ms in (35.01 / 3.6, 10.0, 36.0):  # TCS5 reads the first as exactly 35 km/h
       with self.subTest(speed_ms=speed_ms):
         self.assertTrue(self._cruise_tx(sw_state=2, speed_ms=speed_ms))
 
   def test_cruise_set_blocked_without_its_conditions(self):
-    for kwargs in ({'speed_ms': 9.0}, {'speed_ms': 37.0}, {'gear_drive': False}, {'door_open': True},
-                   {'seatbelt_unlatched': True}):
+    for kwargs in ({'speed_ms': 34.99 / 3.6}, {'speed_ms': 9.0}, {'speed_ms': 37.0}, {'gear_drive': False},
+                   {'door_open': True}, {'seatbelt_unlatched': True}):
       with self.subTest(**kwargs):
+        self.setUp()
         self.assertFalse(self._cruise_tx(sw_state=2, **kwargs))
 
   def test_cruise_set_needs_fresh_doors_and_seatbelt(self):
@@ -368,7 +428,9 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     for _ in range(13):  # 260 ms without CLU2
       self._cruise_rx(clu2=False)
     self.assertFalse(self._tx(self._clu1_tx_msg(self._cruise_rx(clu2=False), sw_state=2)))
-    self.assertTrue(self._tx(self._clu1_tx_msg(self._cruise_rx(clu2=False), sw_state=4)))
+    for sw_state in (4, 0):
+      with self.subTest(sw_state=sw_state):
+        self.assertTrue(self._tx(self._clu1_tx_msg(self._cruise_rx(clu2=False), sw_state=sw_state)))
 
   def test_cruise_set_blocked_outside_speed_range(self):
     for speed_ms in (9.0, 37.0):
@@ -381,8 +443,106 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
   def test_cruise_set_blocked_with_door_open(self):
     self.assertFalse(self._cruise_tx(sw_state=2, door_open=True))
 
-  def test_cruise_main_allowed_stopped_and_out_of_drive(self):
-    self.assertTrue(self._cruise_tx(sw_main=1, speed_ms=0.0, gear_drive=False))
+  def test_cruise_main_switches_on_only_under_the_prerequisites(self):
+    self.assertTrue(self._cruise_tx(sw_main=1, speed_ms=0.0))
+    self._cruise_tx(dt_us=100_000)
+    self.assertFalse(self._cruise_tx(sw_main=1, gear_drive=False))
+
+  def test_cruise_main_switches_off_whatever_the_prerequisites(self):
+    for kwargs in ({'gear_drive': False}, {'door_open': True}, {'seatbelt_unlatched': True}, {'speed_ms': 0.0}):
+      with self.subTest(**kwargs):
+        self.setUp()
+        self._cruise_rx(main_lamp=True)
+        self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, **kwargs))
+
+  def test_cruise_main_off_is_judged_by_the_lamp_at_its_edge(self):
+    self._cruise_rx(main_lamp=True)
+    self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+    for _ in range(10):  # the ECM has switched off; the press goes on until it is released
+      self.assertTrue(self._cruise_tx(sw_main=1, gear_drive=False))
+    self.assertTrue(self._cruise_tx(gear_drive=False, dt_us=70_000))
+    self.assertFalse(self._cruise_tx(sw_main=1, gear_drive=False))
+
+  def test_cruise_main_on_press_stops_when_the_prerequisites_fail(self):
+    self.assertTrue(self._cruise_tx(sw_main=1))
+    self.assertFalse(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+
+  def test_cruise_main_off_needs_a_fresh_valid_lamp(self):
+    self._cruise_rx(main_lamp=True)
+    self._cruise_rx(main_lamp=None, dt_us=50_000)
+    self.assertFalse(self._cruise_tx(sw_main=1, main_lamp=None, gear_drive=False, dt_us=60_000))  # lamp 110 ms old
+
+    self.setUp()
+    self._cruise_rx(main_lamp=True)
+    self.safety.safety_rx_hook(self._ems6_msg(main=True, bad_checksum=True))
+    self.assertFalse(self._cruise_tx(sw_main=1, main_lamp=None, gear_drive=False))
+
+  def _main_switched_off(self):
+    """MAIN pressed outside the prerequisites while the ECM shows the main on."""
+    self._cruise_rx(main_lamp=True)
+    for _ in range(3):
+      self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+
+  def test_each_main_edge_is_judged_by_the_lamp(self):
+    for between in ({}, {'sw_state': 4}):
+      with self.subTest(**between):
+        self.setUp()
+        self._main_switched_off()
+        self.assertTrue(self._cruise_tx(gear_drive=False, **between))
+        self.assertFalse(self._cruise_tx(sw_main=1, gear_drive=False))
+
+  def test_main_edge_after_the_ecm_heard_the_cluster_is_judged_by_the_lamp(self):
+    self._main_switched_off()
+    last_copy = self._auto_tx_time_us
+    for dt_us in (20_000, 20_000, 12_000):
+      payload = self._cruise_rx(gear_drive=False, dt_us=dt_us)
+      fwd = self.safety.safety_fwd_hook(2, 0x4F0)
+    self.assertEqual(0, fwd)  # the hold ran out and the cluster's frame went through
+    self.safety.set_timer(last_copy + 58_000)  # still within the press
+    self.assertFalse(self._tx(self._clu1_tx_msg(payload, sw_main=1)))
+
+  def test_main_edge_while_the_lamp_is_still_on_switches_off(self):
+    self._main_switched_off()
+    self.assertTrue(self._cruise_tx(gear_drive=False, main_lamp=True))
+    self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+
+  def test_main_after_a_quiet_gap_is_judged_by_the_lamp(self):
+    self._main_switched_off()
+    for _ in range(4):  # no copies while the ECM switches off
+      self._cruise_rx(gear_drive=False)
+    self.assertFalse(self._cruise_tx(sw_main=1, gear_drive=False))
+
+  def test_switching_off_right_after_a_capped_press_is_judged_by_the_lamp(self):
+    for _ in range(100):  # 2 s at 20 ms
+      self._cruise_tx(sw_state=2)
+    self.assertFalse(self._cruise_tx(sw_state=2))
+    self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+
+  def test_cruise_main_off_needs_a_valid_ems6_counter(self):
+    for _ in range(2 * common.MAX_WRONG_COUNTERS):
+      self._cruise_rx(main_lamp=True, dt_us=10_000)
+    self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+
+    self.setUp()
+    self._cruise_rx(main_lamp=True)
+    for _ in range(common.MAX_WRONG_COUNTERS):
+      self._ems6_cnt = 0
+      self.safety.safety_rx_hook(self._ems6_msg(main=True))
+    self.assertFalse(self._cruise_tx(sw_main=1, main_lamp=None, gear_drive=False))
+
+  def test_glow_plug_bit_is_not_the_main_lamp(self):
+    self._cruise_rx(main_lamp=None)
+    self.safety.safety_rx_hook(self._ems6_msg(glow=True))
+    self.assertFalse(self._cruise_tx(sw_main=1, main_lamp=None, gear_drive=False, dt_us=10_000))
+
+  def test_ems6_checksum_matches_the_car(self):
+    for frame in ('084b4536ffb7b309', '08660032ffb99d1e', '0a96c830ffc27157'):
+      with self.subTest(frame=frame):
+        self.assertTrue(self.safety.safety_rx_hook(common.make_msg(0, 0x260, 8, bytes.fromhex(frame))))
+        corrupt = bytearray.fromhex(frame)
+        corrupt[7] ^= 0x01
+        self.assertFalse(self.safety.safety_rx_hook(common.make_msg(0, 0x260, 8, bytes(corrupt))))
 
   def test_cruise_blocked_when_cluster_frame_is_stale(self):
     payload = self._cruise_rx()
@@ -390,19 +550,122 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.safety.set_timer(self._auto_tx_time_us)
     self.assertFalse(self._tx(self._clu1_tx_msg(payload, sw_state=2)))
 
-  def test_cruise_rate_limited(self):
+  def test_cruise_copies_at_least_7ms_apart(self):
     self.assertTrue(self._cruise_tx(sw_state=2))
-    self.assertFalse(self._cruise_tx(sw_state=2, dt_us=5_000))
-    self.assertTrue(self._cruise_tx(sw_state=2, dt_us=10_000))
+    self.assertFalse(self._cruise_tx(sw_state=2, dt_us=6_999))
+    self.assertTrue(self._cruise_tx(sw_state=2, dt_us=1))
 
   def test_cruise_taps_separated_by_a_release_all_pass(self):
-    # A tap is released by going quiet; the next tap must not inherit the previous one's budget.
+    # The next tap must not inherit the previous one's budget.
     for tap in range(6):
       with self.subTest(tap=tap):
         for _ in range(20):  # 0.4 s of pressing
           self.assertTrue(self._cruise_tx(sw_state=2))
         for _ in range(30):  # 0.6 s quiet
           self._cruise_rx()
+
+  def test_cruise_press_ends_once_no_pressed_copy_came_for_60ms(self):
+    for _ in range(75):  # 1.5 s
+      self.assertTrue(self._cruise_tx(sw_state=2))
+    self.assertTrue(self._cruise_tx(dt_us=30_000))
+    self.assertTrue(self._cruise_tx(sw_state=2, dt_us=30_000))
+    for _ in range(74):  # a new 1.5 s press
+      self.assertTrue(self._cruise_tx(sw_state=2))
+
+  def test_cruise_short_releases_do_not_restart_a_press(self):
+    accepted = [self._cruise_tx(sw_state=2 if i % 2 == 0 else 0) for i in range(110)]
+    self.assertEqual(100, accepted.index(False))  # pressed copies 40 ms apart for 2 s are one press
+    self.assertTrue(all(accepted[1::2]))
+
+  def test_cruise_pressed_copies_less_than_60ms_apart_are_one_press(self):
+    accepted = [self._cruise_tx(sw_state=2, dt_us=59_000) for _ in range(40)]
+    self.assertFalse(all(accepted))
+
+  def test_cruise_mute_lasts_1s(self):
+    for _ in range(100):  # 2 s at 20 ms
+      self._cruise_tx(sw_state=2)
+    self.assertFalse(self._cruise_tx(sw_state=2))
+    for _ in range(48):
+      self._cruise_tx()
+    self.assertFalse(self._cruise_tx(sw_state=2))  # 0.98 s into the mute
+    self.assertTrue(self._cruise_tx(sw_state=2))
+
+  def test_cruise_main_press_is_capped_too(self):
+    for _ in range(100):  # 2 s at 20 ms
+      self.assertTrue(self._cruise_tx(sw_main=1))
+    self.assertFalse(self._cruise_tx(sw_main=1))
+
+  def test_switching_the_cruise_off_is_never_capped(self):
+    for kwargs in ({'sw_state': 4}, {'sw_main': 1, 'main_lamp': True}, {'sw_state': 4, 'sw_main': 1, 'main_lamp': True}):
+      with self.subTest(**kwargs):
+        self.setUp()
+        self._cruise_rx(main_lamp=kwargs.get('main_lamp', False))
+        for _ in range(150):  # 3 s
+          self.assertTrue(self._cruise_tx(**kwargs))
+
+  def test_cancel_passes_during_the_mute(self):
+    for _ in range(100):  # 2 s at 20 ms
+      self._cruise_tx(sw_state=2)
+    self.assertFalse(self._cruise_tx(sw_state=2))
+    self.assertTrue(self._cruise_tx(sw_state=4))
+    self.assertFalse(self._cruise_tx(sw_state=2))
+
+  def test_presses_refused_by_the_mute_do_not_keep_a_press_going(self):
+    for _ in range(100):  # 2 s at 20 ms
+      self._cruise_tx(sw_state=2)
+    self.assertFalse(self._cruise_tx(sw_state=2))  # muted for 1 s from here
+    for _ in range(24):
+      self._cruise_tx()
+    self.assertTrue(self._cruise_tx(sw_state=4))
+    for _ in range(24):
+      self.assertFalse(self._cruise_tx(sw_state=2))
+    for _ in range(95):  # once the mute is over SET starts a press of its own
+      self.assertTrue(self._cruise_tx(sw_state=2))
+
+  def test_refused_presses_do_not_keep_a_press_going(self):
+    for _ in range(95):  # 1.9 s of SET copies at 20 ms
+      self.assertTrue(self._cruise_tx(sw_state=2))
+    for _ in range(5):  # 100 ms of pressed frames that are not copies
+      forged = bytearray(self._cruise_rx())
+      forged[5] ^= 0xFF
+      self.assertFalse(self._tx(self._clu1_tx_msg(forged, sw_state=2)))
+    self.assertTrue(self._cruise_tx(sw_state=2))
+
+  def test_only_classic_standard_id_copies_pass(self):
+    for flag in ('extended', 'fd'):
+      for bus, addr in ((0, 0x4F0), (2, 0x164)):
+        with self.subTest(flag=flag, addr=hex(addr)):
+          self.setUp()
+          if addr == 0x4F0:
+            dat = bytes(self._cruise_rx())
+          else:
+            self._set_prereqs_normal_and_stabilized(0)
+            dat = bytes(self._vsm1_msg(0, steer_req=0)[0].data[0:8])
+          msg = common.make_msg(bus, addr, 8, dat)
+          setattr(msg[0], flag, 1)
+          self.assertFalse(self.safety.safety_tx_hook(msg))
+          self.assertNotEqual(-1, self.safety.safety_fwd_hook(2 - bus, addr))
+          setattr(msg[0], flag, 0)
+          self.assertTrue(self.safety.safety_tx_hook(msg))
+
+  def test_clu1_copy_refused_when_any_kept_bit_differs(self):
+    self.assertTrue(self._tx(self._clu1_tx_msg(self._cruise_rx())))
+    newest = self._cruise_rx()
+    for byte, bit in kept_bits(CLU1_OWN):
+      forged = bytearray(newest)
+      forged[byte] ^= 1 << bit
+      with self.subTest(byte=byte, bit=bit):
+        self.assertFalse(self._tx(self._clu1_tx_msg(forged)))
+    self.assertTrue(self._tx(self._clu1_tx_msg(newest)))
+
+  def test_clu1_copy_reaches_back_exactly_the_history(self):
+    for newer, accepted in ((RELAY_HISTORY - 1, True), (RELAY_HISTORY, False)):
+      with self.subTest(newer_frames=newer):
+        self.setUp()
+        oldest = self._cruise_rx()
+        for _ in range(newer):
+          self._cruise_rx()
+        self.assertEqual(accepted, self._tx(self._clu1_tx_msg(oldest, sw_state=2)))
 
   def test_cruise_press_duration_is_capped_then_muted(self):
     for _ in range(100):  # 2 s at 20 ms
@@ -463,9 +726,9 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
   # ── Prerequisite setup helpers ────────────────────────────────────────────
 
   def _prereq_msgs(self):
-    """Every required message by name: vehicle bus, then the EPS bus it shares with the cluster."""
+    """Every required message by name: main bus, then sub bus."""
     return (
-      ("VSM1", self._vsm1_vehicle_msg), ("TCS1", self._tcs1_msg), ("TCS5", self._tcs5_msg), ("ESP2", self._esp2_msg),
+      ("VSM1", self._esc_vsm1_msg), ("TCS1", self._tcs1_msg), ("TCS5", self._tcs5_msg), ("ESP2", self._esp2_msg),
       ("WHL_PUL", self._whl_pul_msg), ("TCU1", self._tcu1_msg), ("TCU2", self._tcu2_msg),
       ("VSM2", lambda: self._vsm2_msg(torque=-self._last_driver_torque)), ("SAS1", self._sas1_msg),
       ("MDPS1", self._mdps1_msg), ("CLU1", self._clu1_msg), ("CLU2", self._clu2_msg),
@@ -605,6 +868,92 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self._set_prereqs_normal()
     self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0)))
 
+  def test_vsm1_copies_each_esc_frame_once(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self._set_prereqs_normal_and_stabilized(0)
+    copy = self._vsm1_msg(0, steer_req=0)
+    self.assertTrue(super()._tx(copy))
+    self.safety.set_timer(110_000)
+    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0)))
+    self._set_prereqs_normal()
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+
+  def test_vsm1_copies_esc_frames_in_order(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self._set_prereqs_normal_and_stabilized(0)
+    older = self._newest_esc_cnt()
+    self.safety.set_timer(110_000)
+    self._set_prereqs_normal()
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+    self.safety.set_timer(120_000)
+    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0, cnt=older)))
+
+  def test_vsm1_accepts_a_recent_but_not_newest_esc_frame(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self._set_prereqs_normal_and_stabilized(0)
+    recent = self._newest_esc_cnt()
+    for t in (110_000, 120_000, 130_000):
+      self.safety.set_timer(t)
+      self._set_prereqs_normal()
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0, cnt=recent)))
+
+  def test_vsm1_rejects_a_frame_the_esc_did_not_send(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self._set_prereqs_normal_and_stabilized(0)
+    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0, cnt=self._newest_esc_cnt() + 1)))
+    for byte in (3, 4, 5):
+      with self.subTest(byte=byte):
+        msg = self._vsm1_msg(0, steer_req=0)
+        msg.data[byte] = 0x01
+        msg.data[7] = self._vsm_xor_checksum([msg.data[i] for i in range(8)])
+        self.assertFalse(super()._tx(msg))
+
+  def test_vsm1_copy_refused_when_any_kept_bit_differs(self):
+    self._set_prereqs_normal_and_stabilized(0)
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+    self._esc_frames(1, 100_000)
+    newest = [self._vsm1_msg(0, steer_req=0).data[i] for i in range(8)]
+    for byte, bit in kept_bits(VSM1_OWN):
+      forged = list(newest)
+      forged[byte] ^= 1 << bit
+      with self.subTest(byte=byte, bit=bit):
+        self.assertFalse(super()._tx(self._vsm1_copy(forged)))
+    self.assertTrue(super()._tx(self._vsm1_copy(newest)))
+
+  def test_vsm1_copy_reaches_back_exactly_the_history(self):
+    for newer, accepted in ((RELAY_HISTORY - 1, True), (RELAY_HISTORY, False)):
+      with self.subTest(newer_frames=newer):
+        self.setUp()
+        self._set_prereqs_normal_and_stabilized(0)
+        oldest = self._newest_esc_cnt()
+        self._esc_frames(newer, 100_000)
+        self.assertEqual(accepted, super()._tx(self._vsm1_msg(0, steer_req=0, cnt=oldest)))
+
+  def test_refused_non_copy_leaves_the_torque_checks_alone(self):
+    self._set_prereqs_normal_and_stabilized(0)
+    # torque without a steer request is refused and stays refused until a zero torque request is accepted
+    self.assertFalse(super()._tx(self._vsm1_msg(100, steer_req=0)))
+    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0, cnt=(self._newest_esc_cnt() + 1) % 16)))
+    self._esc_frames(1, 100_000)
+    self.assertFalse(super()._tx(self._vsm1_msg(100, steer_req=1)))
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=1)))
+    self._esc_frames(1, 110_000)
+    self.assertTrue(super()._tx(self._vsm1_msg(100, steer_req=1)))
+
+  def test_reinit_forgets_the_esc_frames_before_it(self):
+    self._set_prereqs_normal_and_stabilized(0)
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+    t = self._esc_frames(1, 100_000)
+    uncopied = self._newest_esc_cnt()
+    self.safety.set_safety_hooks(CarParams.SafetyModel.avanteMd, 0)
+    self._set_prereqs_normal_and_stabilized(t + 10_000)
+    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0, cnt=uncopied)))
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+
   # ── Blocking conditions — vehicle state ──────────────────────────────────
 
   def test_door_open_blocks_tx_and_disengages(self):
@@ -673,11 +1022,11 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0)))
 
   def test_vsm1_non_normal_state_blocks_tx_and_disengages(self):
-    """Vehicle VSM1 in non-idle state must disengage."""
+    """The ESC's VSM1 in a non-idle state must disengage."""
     self._set_prereqs_normal_and_stabilized()
     self.assertTrue(self.safety.get_controls_allowed())
     self.safety.safety_rx_hook(
-      self._vsm1_vehicle_msg(torque=100, steer_req=1, ctr_mode=2))
+      self._esc_vsm1_msg(torque=100, steer_req=1, ctr_mode=2))
     self.assertFalse(self.safety.get_controls_allowed())
     self._refresh_prereqs_on_tx = False
     self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0)))
@@ -687,14 +1036,14 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.safety.set_controls_allowed(True)
     self._refresh_prereqs_on_tx = False
     self.safety.safety_rx_hook(
-      self._vsm1_vehicle_msg(torque=100, steer_req=1, ctr_mode=2))
+      self._esc_vsm1_msg(torque=100, steer_req=1, ctr_mode=2))
     self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0, ctr_mode=0)))
     self.assertFalse(super()._tx(self._vsm1_msg(100, steer_req=1, ctr_mode=2)))
 
   def test_vsm1_normal_state_does_not_disengage(self):
     self._set_prereqs_normal_and_stabilized()
     self.assertTrue(self.safety.get_controls_allowed())
-    self.safety.safety_rx_hook(self._vsm1_vehicle_msg())
+    self.safety.safety_rx_hook(self._esc_vsm1_msg())
     self.assertTrue(self.safety.get_controls_allowed())
 
   def test_non_normal_to_normal_reenables_controls(self):
@@ -708,7 +1057,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.safety.set_timer(0)
     self._set_prereqs_normal_and_stabilized(0)
     self.safety.safety_rx_hook(
-      self._vsm1_vehicle_msg(torque=100, steer_req=1, ctr_mode=2))
+      self._esc_vsm1_msg(torque=100, steer_req=1, ctr_mode=2))
     self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_timer(200_000)
     self._set_prereqs_normal()
@@ -739,7 +1088,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self._set_prereqs_normal_and_stabilized(0)
     self.safety.safety_rx_hook(self._vsm2_msg(def_flag=1))
     self.assertFalse(self.safety.get_controls_allowed())
-    # T_clear=100_000: msgs 1-9 still see vsm2_normal=False → block_last_time→100_000
+    # T_clear=100_000: the msgs before VSM2 still see vsm2_normal=False → block_last_time→100_000
     self.safety.set_timer(100_000)
     self._set_prereqs_normal()
     # T_clear + 100_000 = 200_000: stabilized → re-enable
@@ -761,7 +1110,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self._set_prereqs_normal_and_stabilized(0)
     self.safety.safety_rx_hook(self._sas1_msg(stat=0))
     self.assertFalse(self.safety.get_controls_allowed())
-    # T_clear=100_000: msgs 1-10 still see sas1_valid=False → block_last_time→100_000
+    # T_clear=100_000: the msgs before SAS1 still see sas1_valid=False → block_last_time→100_000
     self.safety.set_timer(100_000)
     self._set_prereqs_normal()
     # T_clear + 100_000 = 200_000: stabilized → re-enable
@@ -812,44 +1161,12 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
 
   # ── Staleness blocking ────────────────────────────────────────────────────
 
-  def test_stale_vsm1_vehicle_blocks_tx_allows_fwd(self):
+  def test_stale_esc_vsm1_blocks_tx_allows_fwd(self):
     self.safety.set_controls_allowed(True)
     self._set_prev_torque(0)
     self.safety.set_timer(0)
     self._set_prereqs_normal()
     self.safety.set_timer(200_001)  # > 100 ms stale
-    self._refresh_prereqs_on_tx = False
-    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
-
-  def test_stale_vsm2_blocks_tx_allows_fwd(self):
-    self.safety.set_controls_allowed(True)
-    self._set_prev_torque(0)
-    self.safety.set_timer(0)
-    self._set_prereqs_normal()
-    # Refresh vehicle bus messages but let VSM2 go stale
-    self.safety.set_timer(100_000)
-    self.safety.safety_rx_hook(self._vsm1_vehicle_msg())
-    self.safety.safety_rx_hook(self._tcs1_msg())
-    self.safety.safety_rx_hook(self._tcs5_msg())
-    self.safety.safety_rx_hook(self._sas1_msg())
-    self.safety.set_timer(200_001)
-    self._refresh_prereqs_on_tx = False
-    self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
-
-  def test_stale_sas1_blocks_tx_allows_fwd(self):
-    self.safety.set_controls_allowed(True)
-    self._set_prev_torque(0)
-    self.safety.set_timer(0)
-    self._set_prereqs_normal()
-    self.safety.set_timer(100_000)
-    self.safety.safety_rx_hook(self._vsm1_vehicle_msg())
-    self.safety.safety_rx_hook(self._tcs1_msg())
-    self.safety.safety_rx_hook(self._vsm2_msg())
-    self.safety.set_timer(200_001)
     self._refresh_prereqs_on_tx = False
     self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
     self.assertFalse(self.safety.get_controls_allowed())
@@ -861,7 +1178,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     # CLU2 and MDPS1 are 10 Hz messages in real logs and can arrive slightly
     # over 100 ms apart, so refresh only the faster prereqs at +90 ms.
     self.safety.set_timer(190_000)
-    self.safety.safety_rx_hook(self._vsm1_vehicle_msg())
+    self.safety.safety_rx_hook(self._esc_vsm1_msg())
     self.safety.safety_rx_hook(self._tcs1_msg())
     self.safety.safety_rx_hook(self._tcs5_msg())
     self.safety.safety_rx_hook(self._esp2_msg())
@@ -906,6 +1223,18 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
         self._refresh_prereqs_on_tx = False
         self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=1, ctr_mode=2)))
 
+  def test_stabilized_controls_survive_the_timer_wrap(self):
+    """2^32 us without a blocking condition must not reopen the stabilization window."""
+    self._set_prereqs_normal_and_stabilized(0)
+    self._refresh_prereqs_on_tx = False
+    t = 100_000
+    while t < (1 << 32) + 150_000:
+      t += 90_000 if t < (1 << 32) - 100_000 else 10_000
+      self.safety.set_timer(t % (1 << 32))
+      self._set_prereqs_normal()
+      if t >= (1 << 32) - 20_000:
+        self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)), f"rejected {t - (1 << 32)} us after the wrap")
+
   def test_stale_then_normal_reenables_controls(self):
     self.safety.set_controls_allowed(True)
     self.safety.set_timer(0)
@@ -935,28 +1264,36 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
     self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x164))
 
-  def test_vsm1_fwd_allowed_after_30ms_timeout(self):
-    """After 30 ms without openpilot TX, stock VSM1 must be forwarded again."""
+  def test_stock_vsm1_held_back_40ms_after_a_copy(self):
+    self._set_prereqs_normal_and_stabilized(0)
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+    self.safety.set_timer(140_000)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x164))
+    self.safety.set_timer(140_001)
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
+
+  def test_vsm1_fwd_allowed_after_40ms_timeout(self):
+    """After 40 ms without openpilot TX, stock VSM1 must be forwarded again."""
     self.safety.set_controls_allowed(True)
     self._set_prev_torque(0)
     self._set_prereqs_normal_and_stabilized(10_000)
     self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
-    self.safety.set_timer(140_001)
+    self.safety.set_timer(150_001)
     self._set_prereqs_normal()
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
 
   def test_vsm1_fwd_allowed_when_prereqs_not_normal(self):
     """Stock VSM1 must be forwarded when any blocking condition is present."""
     self.safety.safety_rx_hook(
-      self._vsm1_vehicle_msg(torque=100, steer_req=1, ctr_mode=2))
+      self._esc_vsm1_msg(torque=100, steer_req=1, ctr_mode=2))
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
 
   def test_vsm1_fwd_bus2_always_blocked(self):
-    """MDPS VSM1 feedback must never be forwarded to bus 0."""
+    """A VSM1 heard on the sub bus is never forwarded to the main bus."""
     self._set_prereqs_normal()
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x164))
     self.safety.safety_rx_hook(
-      self._vsm1_vehicle_msg(torque=100, steer_req=1, ctr_mode=2))
+      self._esc_vsm1_msg(torque=100, steer_req=1, ctr_mode=2))
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x164))
 
   def test_vsm1_fwd_one_frame_delay(self):
@@ -965,24 +1302,27 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self._set_prev_torque(0)
     self._set_prereqs_normal_and_stabilized(10_000)
     self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
-    non_normal = self._vsm1_vehicle_msg(torque=100, steer_req=1, ctr_mode=2)
+    non_normal = self._esc_vsm1_msg(torque=100, steer_req=1, ctr_mode=2)
     fwd_before_rx = self.safety.safety_fwd_hook(0, 0x164)
     self.safety.safety_rx_hook(non_normal)
     self.assertEqual(-1, fwd_before_rx)
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
 
-  def test_clu1_fwd_allowed_before_any_openpilot_press(self):
+  def test_clu1_fwd_allowed_before_any_openpilot_copy(self):
     self._cruise_rx()
     self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
 
-  def test_clu1_fwd_blocked_while_openpilot_presses(self):
-    """While openpilot presses, the powertrain hears only openpilot's CLU1."""
-    self.assertTrue(self._cruise_tx(sw_state=2))
-    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
-    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x690))
+  def test_clu1_fwd_blocked_while_openpilot_copies(self):
+    """While openpilot copies the cluster's CLU1, pressed or not, the main bus hears only the copies."""
+    for sw_state in (0, 2):
+      with self.subTest(sw_state=sw_state):
+        self.assertTrue(self._cruise_tx(sw_state=sw_state))
+        self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
+        self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x690))
+        self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x4F0))
 
-  def test_clu1_fwd_resumes_50ms_after_openpilot_goes_quiet(self):
-    self.assertTrue(self._cruise_tx(sw_main=1))
+  def test_clu1_fwd_resumes_50ms_after_the_copies_stop(self):
+    self.assertTrue(self._cruise_tx())
     self.safety.set_timer(self._auto_tx_time_us + 50_000)
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
     self.safety.set_timer(self._auto_tx_time_us + 50_001)
@@ -991,6 +1331,39 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.safety.set_timer(self._auto_tx_time_us + 50_000)
     self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
 
+  def test_reinit_starts_the_cluster_relay_afresh(self):
+    self.assertTrue(self._tx(self._clu1_tx_msg(self._cruise_rx())))
+    t = self._auto_tx_time_us
+    self.safety.set_safety_hooks(CarParams.SafetyModel.avanteMd, 0)
+    # prerequisites stable again right at the last copy, so nothing left from it may hold or delay the next one
+    self._set_prereqs_normal_and_stabilized(t - 100_000)
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+    self.safety.set_timer(t + 1_000)
+    payload = self._clu1_payload()
+    self.safety.safety_rx_hook(common.make_msg(2, 0x4F0, 8, bytes(payload)))
+    self.assertTrue(self._tx(self._clu1_tx_msg(payload)))
+
+  def test_clu1_held_while_the_copies_come_whatever_the_prerequisites(self):
+    self.assertTrue(self._cruise_tx())
+    payload = self._cruise_rx(door_open=True, dt_us=10_000)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
+    self.assertTrue(self._tx(self._clu1_tx_msg(payload)))
+    self.assertTrue(self._cruise_tx(sw_state=4, gear_drive=False))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
+
+  def test_refused_press_hands_the_powertrain_back_to_the_cluster_at_once(self):
+    for refused in ({'sw_state': 2, 'door_open': True}, {'sw_state': 1}):
+      with self.subTest(**refused):
+        self.setUp()
+        self.assertTrue(self._cruise_tx())
+        self.assertFalse(self._cruise_tx(**refused))
+        self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+
+  def test_copy_too_soon_keeps_the_hold(self):
+    self.assertTrue(self._cruise_tx())
+    self.assertFalse(self._cruise_tx(sw_state=4, dt_us=5_000))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
+
   def test_rejected_clu1_does_not_hold_back_the_cluster(self):
     self.assertFalse(self._cruise_tx(sw_state=1))
     self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
@@ -998,28 +1371,85 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
   def test_capped_press_hands_the_powertrain_back_to_the_cluster(self):
     for _ in range(100):  # 2 s at 20 ms
       self._cruise_tx(sw_state=2)
-    last_accepted = self._auto_tx_time_us
-    self.assertFalse(self._cruise_tx(sw_state=2))
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x4F0))
-    while self._auto_tx_time_us <= last_accepted + 50_000:
-      self.assertFalse(self._cruise_tx(sw_state=2))
+    self.assertFalse(self._cruise_tx(sw_state=2))
     self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
 
   def test_fwd_hook(self):
-    """Until openpilot sends anything, every message but the MDPS's VSM1 is forwarded."""
+    """Until openpilot sends anything, every message is forwarded but a VSM1 or EMS6 heard on the sub bus."""
     for bus in range(3):
       for addr in self.SCANNED_ADDRS:
-        if bus == 0 and addr == 0x164:
-          continue  # covered by dedicated VSM1 fwd tests
+        if addr == 0x164 or (bus, addr) in self.CROSSED:
+          continue  # covered by the dedicated VSM1 fwd and joined-bus tests
         fwd_bus = self.FWD_BUS_LOOKUP.get(bus, -1)
         if bus in self.FWD_BLACKLISTED_ADDRS and addr in self.FWD_BLACKLISTED_ADDRS[bus]:
           fwd_bus = -1
         self.assertEqual(fwd_bus, self.safety.safety_fwd_hook(bus, addr),
                          f"{addr=:#x} from {bus=} expected fwd to {fwd_bus=}")
 
+  # ── Joined buses ──────────────────────────────────────────────────────────
+  # the ESC's VSM1 or the ECM's EMS6 heard on the sub bus
+  CROSSED = ((2, 0x164), (2, 0x260))
+
+  def test_joined_buses_stop_relaying_and_sending_while_they_last(self):
+    for crossed in self.CROSSED:
+      with self.subTest(crossed=crossed):
+        self.setUp()
+        self._set_prereqs_normal_and_stabilized(0)
+        self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+        self.assertEqual(-1, self.safety.safety_fwd_hook(*crossed))
+        for bus, addr in ((0, 0x1F1), (0, 0x164), (2, 0x4F0), (2, 0x165)):
+          self.assertEqual(-1, self.safety.safety_fwd_hook(bus, addr), (bus, hex(addr)))
+        payload = self._cruise_rx(dt_us=10_000)
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(super()._tx(self._clu1_tx_msg(payload)))
+        self.assertFalse(super()._tx(self._clu1_tx_msg(payload, sw_state=4)))
+        self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0)))
+
+        # the harness splits the buses again: relaying resumes, controls after the usual stabilization
+        self.safety.set_timer(150_001)
+        self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x1F1))
+        self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x4F0))
+        self._set_prereqs_normal_at(160_000)
+        self.assertFalse(self.safety.get_controls_allowed())
+        self._set_prereqs_normal_at(210_000)
+        self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_joined_buses_are_caught_from_the_first_frame_after_the_mode_is_set(self):
+    for crossed in self.CROSSED:
+      with self.subTest(crossed=crossed):
+        self.safety.set_safety_hooks(CarParams.SafetyModel.avanteMd, 0)
+        self.assertEqual(-1, self.safety.safety_fwd_hook(*crossed))
+        self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x1F1))
+        self.assertFalse(self.safety.get_relay_malfunction())
+
+  def test_joined_buses_release_50ms_after_the_last_crossed_frame(self):
+    for crossed in self.CROSSED:
+      with self.subTest(crossed=crossed):
+        self.setUp()
+        self.safety.set_timer(1_000)
+        self.assertEqual(-1, self.safety.safety_fwd_hook(*crossed))
+        self.safety.set_timer(51_000)
+        self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x1F1))
+        self.safety.set_timer(51_001)
+        self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x1F1))
+        # stays released when the timer wraps back into the window
+        self.safety.set_timer(51_000)
+        self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x1F1))
+
+  def test_either_crossed_frame_keeps_the_buses_joined(self):
+    self.safety.set_timer(1_000)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x164))
+    self.safety.set_timer(40_000)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x260))
+    self.safety.set_timer(90_000)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x1F1))
+    self.safety.set_timer(90_001)
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x1F1))
+
   # ── Cluster frame source ──────────────────────────────────────────────────
 
-  def test_cluster_frames_on_the_vehicle_bus_are_ignored(self):
+  def test_cluster_frames_on_the_main_bus_are_ignored(self):
     self._set_prereqs_normal_and_stabilized()
     self.safety.safety_rx_hook(self._clu2_msg(door_open=True, seatbelt_unlatched=True, bus=0))
     self.safety.safety_rx_hook(self._clu1_msg(parking_brake=True, bus=0))
@@ -1027,10 +1457,10 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.safety.safety_rx_hook(self._clu2_msg(door_open=True))
     self.assertFalse(self.safety.get_controls_allowed())
 
-  def test_controls_need_the_cluster_on_the_eps_bus(self):
+  def test_controls_need_the_cluster_on_the_sub_bus(self):
     for t in (0, 100_000, 200_000):
       self.safety.set_timer(t)
-      for msg in (self._vsm1_vehicle_msg(), self._tcs1_msg(), self._tcs5_msg(), self._esp2_msg(), self._whl_pul_msg(),
+      for msg in (self._esc_vsm1_msg(), self._tcs1_msg(), self._tcs5_msg(), self._esp2_msg(), self._whl_pul_msg(),
                   self._tcu1_msg(), self._tcu2_msg(), self._vsm2_msg(), self._sas1_msg(), self._mdps1_msg(),
                   self._clu1_msg(bus=0), self._clu2_msg(bus=0)):
         self.safety.safety_rx_hook(msg)
@@ -1046,7 +1476,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
 
   # ── Driver torque measurement source ─────────────────────────────────────
 
-  def test_driver_torque_only_accepted_from_eps_bus(self):
+  def test_driver_torque_only_accepted_from_the_sub_bus(self):
     """Driver torque must only be sampled from VSM2 on bus 2."""
     self._reset_torque_driver_measurement(0)
     # VSM2-like frame on bus 0 (wrong bus) must be ignored
@@ -1160,15 +1590,15 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
 
   def test_corrupt_vsm1_treated_as_non_normal(self):
-    """A VSM1 frame with bad checksum must trigger non-normal state."""
-    self._set_prereqs_normal()
-    self.safety.set_controls_allowed(True)
+    """A VSM1 with a bad checksum fails its rx check, so the ESC's own VSM1 passes again."""
+    self._set_prereqs_normal_and_stabilized(0)
+    self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x164))
     dat = bytearray(8)
     dat[1] = 0x08
     dat[7] = self._vsm_xor_checksum(dat) ^ 0xFF
     self.safety.safety_rx_hook(common.make_msg(0, 0x164, 8, bytes(dat)))
-    # rx_hook not called (invalid checksum) → vsm1_normal retains last good value;
-    # but fwd must be blocked because openpilot VSM1 was sent recently
+    self.assertFalse(self.safety.get_controls_allowed())
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
 
 

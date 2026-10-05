@@ -404,8 +404,18 @@ class Sim:
     self.signals = normal_signals()
     self.pedal_base = self.signals.pedal_pct
     self.brake = False
+    self.precond = True
+    self.urgent = False
+    self.lamps_valid = True
     self.now = 0
     self.requests: list[ButtonRequest] = []
+    # buttons the host pressed while the prerequisites were lost, before panda
+    self.pressed_in_loss: list[tuple[int, int]] = []
+    # each press as it starts: (nanos, 'MAIN' | 'SET' | 'CANCEL')
+    self.presses: list[tuple[int, str]] = []
+    self._sw_main_prev = 0
+    self._sw_state_prev = 0
+    self._main_press_off = False
 
   def step(self, long_press=False):
     self.now += FRAME
@@ -418,11 +428,28 @@ class Sim:
                                  wheel_from_cluster(self.ecm.v) * CV.KPH_TO_MS, 0., self.signals)
     if request != ButtonRequest.NONE:
       self.requests.append(request)
-    self.cruise.update(self.now, long_press, True, self.ecm.main, self.ecm.engaged, self.ecm.v, True, True,
+    self.cruise.update(self.now, long_press, self.lamps_valid, self.ecm.main, self.ecm.engaged, self.ecm.v, self.precond,
+                       True,
                        brake=self.signals.brake if self.signals.valid else None, follow_active=self.plan.valid,
-                       request=request, coast_requested=self.plan.valid and self.plan.coast)
+                       request=request, coast_requested=self.plan.valid and self.plan.coast, urgent=self.urgent)
     self.follow.after_buttons(self.now, self.cruise)
-    self.ecm.update(self.now, self.cruise.sw_main, self.cruise.sw_state)
+    sw_main, sw_state = self.cruise.sw_main, self.cruise.sw_state
+    if sw_main and not self._sw_main_prev:
+      self._main_press_off = self.ecm.main
+      self.presses.append((self.now, 'MAIN'))
+    if sw_state and sw_state != self._sw_state_prev:
+      self.presses.append((self.now, 'SET' if sw_state == CLU1_SW_SET else 'CANCEL'))
+    self._sw_main_prev, self._sw_state_prev = sw_main, sw_state
+    if not self.precond and (sw_main or sw_state):
+      self.pressed_in_loss.append((sw_main, sw_state))
+    if not self.precond:
+      # panda passes only the buttons that switch the cruise off: CANCEL, and MAIN pressed while the main is on
+      sw_state = sw_state if sw_state == CLU1_SW_CANCEL else 0
+      sw_main = sw_main if self._main_press_off else 0
+    self.ecm.update(self.now, sw_main, sw_state)
+
+  def presses_after(self, nanos):
+    return [kind for t, kind in self.presses if t > nanos]
 
   def run(self, nanos):
     end = self.now + nanos
@@ -758,11 +785,9 @@ class TestFollow(unittest.TestCase):
     self.assertFalse(sim.cruise.armed)
 
   def _lose_preconditions(self, sim, nanos):
-    end = sim.now + nanos
-    while sim.now < end:
-      sim.now += FRAME
-      sim.cruise.update(sim.now, False, True, sim.ecm.main, sim.ecm.engaged, sim.ecm.v, False, True, brake=False,
-                        follow_active=True)
+    sim.precond = False
+    sim.run(nanos)
+    sim.precond = True
 
   def test_precondition_blip_keeps_the_session(self):
     sim = Sim()
@@ -787,6 +812,348 @@ class TestFollow(unittest.TestCase):
     sim.run(10 * SECOND)
     self.assertFalse(sim.ecm.main)
     self.assertNotIn(ButtonRequest.SET, sim.requests)
+
+  def test_lasting_loss_cancels_then_switches_main_off(self):
+    sim = Sim()
+    sim.engage()
+    start = sim.now
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS - FRAME)
+    self.assertTrue(sim.ecm.engaged)
+    self.assertTrue(sim.run_until(lambda: not sim.ecm.engaged, SECOND))
+    self.assertEqual(['CANCEL'], sim.presses_after(start))
+    self.assertTrue(sim.run_until(lambda: not sim.ecm.main, 2 * SECOND))
+    self.assertEqual(['CANCEL', 'MAIN'], sim.presses_after(start))
+    self.assertFalse(sim.cruise.armed)
+    sim.precond = True
+    sim.run(10 * SECOND)
+    self.assertFalse(sim.ecm.main)
+    self.assertNotIn(ButtonRequest.SET, sim.requests)
+    self._reengage_and_coast(sim)
+
+  def _reengage_and_coast(self, sim):
+    """A session after a switch-off follows as usual: a lead coast cancels and keeps MAIN on."""
+    sim.step(long_press=True)
+    self.assertTrue(sim.until_engaged(10 * SECOND))
+    sim.run(5 * SECOND)
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.COAST, 3 * SECOND))
+    sim.run(SECOND)
+    self.assertTrue(sim.ecm.main)
+    self.assertTrue(sim.cruise.armed)
+
+  def test_lasting_loss_presses_only_main_once_cancel_is_given_up(self):
+    sim = Sim()
+    sim.engage()
+    sim.cruise._cancel_unsupported_since = sim.now
+    start = sim.now
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS + 3 * SECOND)
+    self.assertEqual(['MAIN'], sim.presses_after(start))
+    self.assertFalse(sim.ecm.main)
+
+  def test_unanswered_switch_off_cancel_gives_way_to_main(self):
+    sim = Sim(FakeEcm(cancel_works=False))
+    sim.engage()
+    # a lead coast whose CANCEL went unanswered leaves its attempts behind
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.COAST, 15 * SECOND))
+    sim.plan = FollowPlan(True, 80., 0., False)
+    self.assertTrue(sim.until_engaged(20 * SECOND))
+    sim.run(3 * SECOND)
+    start = sim.now
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS + 6 * SECOND)
+    self.assertEqual(['CANCEL'] * CruiseParams.OFF_CANCEL_ATTEMPTS + ['MAIN'], sim.presses_after(start))
+    self.assertFalse(sim.ecm.main)
+
+  def test_unanswered_switch_off_cancel_is_not_a_coast_failure(self):
+    sim = Sim(FakeEcm(cancel_works=False))
+    sim.engage()
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS + 6 * SECOND)
+    self.assertFalse(sim.ecm.main)
+    self.assertEqual(CruiseState.IDLE, sim.cruise.state)
+    self.assertEqual(0, len(sim.cruise._cancel_failures))
+
+  def test_brief_losses_apart_do_not_add_up(self):
+    sim = Sim()
+    sim.engage()
+    for _ in range(3):
+      self._lose_preconditions(sim, 15 * SECOND // 10)
+      sim.run(16 * SECOND // 10)
+    self.assertTrue(sim.cruise.armed)
+    self.assertTrue(sim.ecm.engaged)
+
+  def test_long_loss_before_engaging_leaves_only_the_grace(self):
+    sim = Sim()
+    self._lose_preconditions(sim, 30 * SECOND)
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS + 2 * FRAME)
+    sim.engage()
+    self._lose_preconditions(sim, SECOND)
+    sim.run(3 * SECOND)
+    self.assertTrue(sim.cruise.armed)
+    self.assertTrue(sim.ecm.engaged)
+
+  def test_urgent_blips_apart_do_not_add_up(self):
+    sim = Sim()
+    sim.engage()
+    for lost_between in (False, True):
+      for _ in range(2):
+        sim.precond, sim.urgent = False, True
+        sim.run(CruiseParams.PRECOND_URGENT_NANOS // 2)
+        sim.precond, sim.urgent = not lost_between, False
+        sim.run(3 * SECOND // 10)
+      sim.precond = True
+      sim.run(3 * SECOND)
+    self.assertTrue(sim.cruise.armed)
+    self.assertTrue(sim.ecm.engaged)
+
+  def test_lasting_loss_ends_an_engagement_under_way(self):
+    sim = Sim(FakeEcm(v_kph=30.))
+    sim.step()
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.WAIT_SET_READY, 5 * SECOND))
+    self._lose_preconditions(sim, CruiseParams.PRECOND_GRACE_NANOS + 2 * SECOND)
+    sim.ecm.v = 80.
+    sim.run(10 * SECOND)
+    self.assertFalse(sim.ecm.main)
+    self.assertFalse(sim.ecm.engaged)
+
+  def test_lead_cancel_under_way_keeps_its_press_when_the_loss_lasts(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS - 3 * FRAME)
+    start = sim.now
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    sim.run(3 * SECOND)
+    self.assertEqual(['CANCEL', 'MAIN'], sim.presses_after(start))
+    self.assertFalse(sim.ecm.main)
+
+  def test_long_press_during_a_loss_engages_nothing(self):
+    sim = Sim()
+    sim.run(5 * FRAME)
+    sim.precond = False
+    sim.step(long_press=True)
+    sim.run(SECOND // 2)
+    sim.precond = True
+    sim.run(5 * SECOND)
+    self.assertEqual([], sim.presses)
+    self.assertFalse(sim.ecm.main)
+
+  def test_loss_during_the_main_on_press_lets_the_lamp_decide(self):
+    for loss in (FRAME, 3 * SECOND // 10, 12 * SECOND // 10):
+      with self.subTest(loss=loss):
+        sim = Sim()
+        sim.step()
+        sim.step(long_press=True)
+        self.assertTrue(sim.run_until(lambda sim=sim: sim.cruise.sw_main, SECOND))
+        start = sim.now
+        self._lose_preconditions(sim, loss)
+        sim.run(3 * SECOND)
+        self.assertEqual([], sim.presses_after(start))
+        self.assertEqual(CruiseState.IDLE, sim.cruise.state)
+        self.assertFalse(sim.ecm.main)
+
+  def test_loss_before_the_main_on_press_starts_drops_the_engagement(self):
+    sim = Sim()
+    self._lose_preconditions(sim, SECOND // 2)
+    sim.step(long_press=True)  # panda still stabilizing: MAIN waits
+    self.assertEqual(CruiseState.PRESS_MAIN_ON, sim.cruise.state)
+    self._lose_preconditions(sim, FRAME)
+    self.assertEqual(CruiseState.IDLE, sim.cruise.state)
+    sim.run(3 * SECOND)
+    self.assertEqual([], sim.presses)
+    self.assertFalse(sim.ecm.main)
+
+  def test_blip_after_main_went_on_keeps_the_engagement(self):
+    sim = Sim()
+    sim.step()
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: sim.ecm.main, SECOND))
+    self._lose_preconditions(sim, FRAME)
+    self.assertTrue(sim.until_engaged(5 * SECOND))
+
+  def test_set_is_let_go_when_a_loss_starts_mid_press(self):
+    sim = Sim(FakeEcm(set_min_kph=200.))
+    sim.step()
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.sw_state == CLU1_SW_SET, 5 * SECOND))
+    sim.precond = False
+    sim.step()
+    self.assertEqual(0, sim.cruise.sw_state)
+    sim.run(SECOND)
+    self.assertEqual([], sim.pressed_in_loss)
+
+  def test_resync_waits_for_the_prerequisites(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.follow.estimator.needs_resync = True
+    start = sim.now
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS // 2)
+    self.assertEqual([], sim.presses_after(start))
+    self.assertTrue(sim.ecm.engaged)
+
+  def test_tap_cut_by_a_blip_is_not_pressed_again(self):
+    sim = Sim()
+    sim.engage()
+    sim.plan = FollowPlan(True, 77., -0.1, False)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.TAP, 5 * SECOND))
+    start = sim.now
+    self._lose_preconditions(sim, FRAME)
+    while sim.cruise.state == CruiseState.TAP:
+      sim.step()
+    self.assertEqual([], sim.presses_after(start))
+
+  def test_missing_brake_information_during_a_brief_loss_keeps_the_coast(self):
+    sim = Sim()
+    sim.engage()
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.COAST, 2 * SECOND))
+    signals = sim.signals
+    sim.signals = FollowSignals()
+    self._lose_preconditions(sim, SECOND // 2)
+    sim.signals = signals
+    sim.step()
+    self.assertTrue(sim.cruise.armed)
+
+  def test_lasting_loss_in_fault_tries_to_switch_off_at_once(self):
+    sim = Sim()
+    sim.engage()
+    sim.ecm.deaf = True
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.FAULT, 30 * SECOND))
+    self.assertTrue(sim.cruise.armed)
+    start = sim.now
+    sim.precond = False
+    self.assertTrue(sim.run_until(lambda: sim.cruise.buttons_pressed, CruiseParams.PRECOND_GRACE_NANOS + SECOND))
+    self.assertEqual(['CANCEL'], sim.presses_after(start))
+
+  def test_switch_off_survives_quiet_lamps(self):
+    sim = Sim()
+    sim.engage()
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.sw_main, SECOND))
+    sim.lamps_valid = False
+    sim.run(5 * FRAME)
+    sim.lamps_valid = True
+    sim.run(5 * SECOND)
+    self.assertFalse(sim.ecm.main)
+    self.assertFalse(sim.cruise.armed)
+
+  def test_quiet_lamps_during_the_switch_off_do_not_bring_the_session_back(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond, sim.urgent = False, True
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.PRESS_CANCEL, SECOND))
+    sim.lamps_valid = False
+    sim.run(5 * FRAME)
+    sim.precond, sim.urgent = True, False
+    sim.run(5 * FRAME)
+    sim.lamps_valid = True
+    sim.run(10 * SECOND)
+    self.assertFalse(sim.cruise.armed)
+    self.assertFalse(sim.ecm.engaged)
+    self.assertFalse(sim.ecm.main)
+    self._reengage_and_coast(sim)
+
+  def test_urgent_loss_ends_the_session_at_once(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.urgent = True
+    self.assertTrue(sim.run_until(lambda: not sim.ecm.main, CruiseParams.PRECOND_URGENT_NANOS + SECOND))
+    self.assertFalse(sim.cruise.armed)
+
+  def test_no_set_or_trim_while_the_prerequisites_are_lost(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.plan = FollowPlan(True, 70., -0.1, False)
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS - 2 * FRAME)
+    self.assertEqual([], [p for p in sim.pressed_in_loss if p[1] == CLU1_SW_SET])
+    self.assertTrue(sim.cruise.armed)
+
+  def test_no_recapture_while_the_prerequisites_are_lost(self):
+    sim = Sim()
+    sim.engage()
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    sim.run_until(lambda: sim.cruise.state == CruiseState.COAST, 2 * SECOND)
+    sim.plan = FollowPlan(True, 70., 0., False)
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS - 2 * FRAME)
+    self.assertEqual([], [p for p in sim.pressed_in_loss if p[1] == CLU1_SW_SET])
+    sim.precond = True
+    self.assertTrue(sim.until_engaged(5 * SECOND))
+
+  def test_engagement_waits_while_the_prerequisites_are_lost(self):
+    sim = Sim()
+    sim.step()
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.WAIT_SET_READY, 5 * SECOND))
+    sim.precond = False
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS - 2 * FRAME)
+    self.assertEqual([], [p for p in sim.pressed_in_loss if p[1] == CLU1_SW_SET])
+    sim.precond = True
+    self.assertTrue(sim.until_engaged(5 * SECOND))
+
+  def test_ecm_cancelling_during_a_loss_ends_the_session(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.step()
+    sim.ecm.drop()                          # the ECM's own cancel, as on N
+    sim.run(30 * FRAME)
+    sim.precond = True
+    sim.run(10 * SECOND)
+    self.assertFalse(sim.cruise.armed)
+    self.assertFalse(sim.ecm.engaged)
+    self.assertNotIn(ButtonRequest.SET, sim.requests)
+
+  def test_lead_coast_passes_during_a_short_loss(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.COAST, CruiseParams.PRECOND_GRACE_NANOS // 2))
+    self.assertTrue(sim.ecm.main)
+    self.assertTrue(sim.cruise.armed)
+
+  def test_brake_during_a_short_loss_ends_the_session(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.brake = True
+    sim.run(5 * FRAME)
+    sim.brake = False
+    sim.run(20 * FRAME)
+    sim.precond = True
+    sim.run(10 * SECOND)
+    self.assertFalse(sim.cruise.armed)
+    self.assertFalse(sim.ecm.engaged)
+    self.assertNotIn(ButtonRequest.SET, sim.requests)
+
+  def test_long_press_during_a_loss_switches_off(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: not sim.ecm.main, CruiseParams.PRECOND_GRACE_NANOS))
+
+  def test_engaged_cruise_is_switched_off_not_adopted_after_a_lasting_loss(self):
+    sim = Sim()
+    sim.engage()
+    sim.precond = False
+    sim.lamps_valid = False                 # the ECM's frame is quiet too: nothing can be pressed or confirmed
+    sim.run(CruiseParams.PRECOND_GRACE_NANOS + SECOND)
+    self.assertTrue(sim.ecm.engaged)
+    self.assertFalse(sim.cruise.armed)
+    sim.lamps_valid = True
+    sim.precond = True
+    self.assertTrue(sim.run_until(lambda: not sim.ecm.main, 20 * SECOND))
+    self.assertFalse(sim.cruise.armed)
 
   def _start_recapture(self, sim):
     sim.plan = FollowPlan(True, 70., -0.5, True)
@@ -826,6 +1193,45 @@ class TestFollow(unittest.TestCase):
     sim.run(10 * SECOND)
     self.assertFalse(sim.cruise.armed)
     self.assertFalse(sim.ecm.main)
+
+  def test_main_recapture_waits_for_the_prerequisites(self):
+    sim = Sim(FakeEcm(cancel_works=False))
+    sim.engage()
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: not sim.ecm.main, 10 * SECOND))
+    sim.run(2 * SECOND)
+    sim.plan = FollowPlan(True, 70., 0., False)
+    self._lose_preconditions(sim, CruiseParams.PRECOND_GRACE_NANOS // 2)
+    self.assertEqual([], sim.pressed_in_loss)
+    self.assertTrue(sim.until_engaged(10 * SECOND))
+    self.assertTrue(sim.cruise.armed)
+
+  def test_brief_loss_during_a_main_recapture_keeps_the_session(self):
+    sim = Sim(FakeEcm(cancel_works=False))
+    sim.engage()
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: not sim.ecm.main, 10 * SECOND))
+    sim.plan = FollowPlan(True, 70., 0., False)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.sw_main, 5 * SECOND))
+    self._lose_preconditions(sim, FRAME)
+    self.assertTrue(sim.cruise.armed)
+    self.assertTrue(sim.until_engaged(10 * SECOND))
+
+  def test_recapture_cut_by_a_loss_waits_for_a_new_request(self):
+    sim = Sim(FakeEcm(set_min_kph=200.))
+    sim.engage_at(80.)
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.COAST, 2 * SECOND))
+    sim.plan = FollowPlan(True, 70., 0., False)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.sw_state == CLU1_SW_SET, 5 * SECOND))
+    sim.precond = False
+    sim.plan = FollowPlan(True, 60., -0.5, False)  # the follow no longer asks for SET
+    sim.ecm.v = 80.
+    sim.run(3 * SECOND // 10)
+    start = sim.now
+    sim.precond = True
+    sim.run(SECOND)
+    self.assertNotIn('SET', sim.presses_after(start))
 
   def test_main_recapture_out_of_range_goes_back_to_coasting(self):
     sim = Sim(FakeEcm(cancel_works=False))

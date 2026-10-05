@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from enum import StrEnum, auto
 
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms
 from opendbc.car.docs_definitions import CarDocs, CarHarness, CarParts, SupportType
@@ -9,10 +10,14 @@ Ecu = CarParams.Ecu
 
 
 class CanBus:
-  VEHICLE = 0
-  # The harness keeps the MDPS and the cluster on bus 2, apart from the rest of the car.
-  EPS = 2
-  CLUSTER = 2
+  MAIN = 0
+  # The harness splits a sub bus off the car's C-CAN, and panda relays between it and the main bus.
+  SUB = 2
+
+
+class ParserBus(StrEnum):
+  MAIN = auto()
+  SUB = auto()
 
 
 AVANTE_MD_DBC = "hyundai_avante_2012"
@@ -63,8 +68,14 @@ class CruiseParams:
   # SET lamp drops without a brake are treated as a pause, but not endlessly.
   UNEXPECTED_DROP_LIMIT = 3
   UNEXPECTED_DROP_WINDOW_NANOS = 60_000_000_000
-  # A precondition blip shorter than this keeps the follow session.
-  PRECOND_GRACE_NANOS = 500_000_000
+  # Lost prerequisites adding up to less than this keep the cruise and the follow session; more switch the cruise off.
+  # An urgent loss (parking brake, gear out of D/S, the ESC stabilizing) only has to outlast a frame glitch.
+  PRECOND_GRACE_NANOS = 2_000_000_000
+  PRECOND_URGENT_NANOS = 100_000_000
+  # panda's own stabilization after a loss, with margin: SET or MAIN on pressed sooner is refused.
+  PRECOND_STABLE_NANOS = 150_000_000
+  # Switching an engaged cruise off for a lost prerequisite tries CANCEL this many times before MAIN OFF.
+  OFF_CANCEL_ATTEMPTS = 2
   # While the stock cruise stays on after the buttons stopped answering, MAIN OFF is retried this often.
   FAULT_RETRY_NANOS = 10_000_000_000
 
@@ -199,10 +210,7 @@ class AvanteMdCarDocs(CarDocs):
 
 @dataclass
 class AvanteMdPlatformConfig(PlatformConfig):
-  dbc_dict: DbcDict = field(default_factory=lambda: {
-    Bus.pt: AVANTE_MD_DBC,
-    Bus.adas: AVANTE_MD_DBC,
-  })
+  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: AVANTE_MD_DBC})
 
 
 class CAR(Platforms):

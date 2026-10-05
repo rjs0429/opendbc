@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
 """The car port (Python) and panda safety (C) decode the same vehicle signals separately; they must agree."""
+import itertools
 import unittest
 
+from opendbc.can import CANParser
 from opendbc.car.avante_md.tests import test_carstate as port
-from opendbc.car.avante_md.values import CanBus
+from opendbc.car.avante_md.values import AVANTE_MD_DBC, CanBus
 from opendbc.safety.tests import common
 from opendbc.safety.tests import test_avante_md as panda
 
 STABILIZE_US = 100_000
 CLU2 = 0x690
+EMS6 = 0x260
 
 
 def port_allows(tcu1=5, tcu2=3, clu1=None, clu2=None, eps=None) -> bool:
   case = port.TestAvanteMdCarState("setUp")
   case.setUp()
-  case.vehicle["TCU1"]["CUR_GR"] = tcu1
-  case.vehicle["TCU2"]["CUR_GR"] = tcu2
+  case.main["TCU1"]["CUR_GR"] = tcu1
+  case.main["TCU2"]["CUR_GR"] = tcu2
   for k, v in (clu1 or {}).items():
-    case.cluster["CLU1"][k] = v
+    case.sub["CLU1"][k] = v
   for k, v in (clu2 or {}).items():
-    case.cluster["CLU2"][k] = v
+    case.sub["CLU2"][k] = v
   for (msg, sig), v in (eps or {}).items():
-    case.eps[msg][sig] = v
+    case.sub[msg][sig] = v
   for _ in range(3):
     case._update()
   return case.CS.should_be_active
@@ -39,16 +42,29 @@ def panda_allows(tcu1=5, tcu2=3, parking_brake=False, drv_door=0, ast_door=0, be
     dat[0] = (drv_door & 0x3) << 6
     dat[2] = belt & 0x3
     dat[6] = ((cnt & 0xF) << 2) | ((ast_door & 0x3) << 6)
-    return common.make_msg(CanBus.CLUSTER, CLU2, 8, bytes(dat))
+    return common.make_msg(CanBus.SUB, CLU2, 8, bytes(dat))
 
   for t in (0, STABILIZE_US, 2 * STABILIZE_US):
     case.safety.set_timer(t)
-    for msg in (case._vsm1_vehicle_msg(), case._tcs1_msg(), case._tcs5_msg(), case._esp2_msg(), case._whl_pul_msg(),
+    for msg in (case._esc_vsm1_msg(), case._tcs1_msg(), case._tcs5_msg(), case._esp2_msg(), case._whl_pul_msg(),
                 case._clu1_msg(parking_brake=parking_brake), clu2(), case._tcu1_msg(gear_disp=tcu1),
                 case._tcu2_msg(gear=tcu2), case._vsm2_msg(def_flag=mdps_def, serr_flag=mdps_serr),
                 case._sas1_msg(stat=sas_stat), case._mdps1_msg()):
       case.safety.safety_rx_hook(msg)
   return bool(case.safety.get_controls_allowed())
+
+
+def port_main_lamp(dat: bytes) -> bool:
+  parser = CANParser(AVANTE_MD_DBC, [("EMS6", 100)], CanBus.MAIN)
+  parser.update([(1, [(EMS6, dat, CanBus.MAIN)])])
+  return parser.vl["EMS6"]["CRUISE_LAMP_M"] != 0
+
+
+def panda_main_lamp(case, ems6) -> bool:
+  """MAIN outside the prerequisites passes only while panda reads the cruise main as on."""
+  case._cruise_rx(main_lamp=None)
+  case.safety.safety_rx_hook(ems6)
+  return case._cruise_tx(sw_main=1, main_lamp=None, gear_drive=False, dt_us=10_000)
 
 
 class TestAvanteMdSafetyAgreement(unittest.TestCase):
@@ -83,6 +99,14 @@ class TestAvanteMdSafetyAgreement(unittest.TestCase):
         with self.subTest(mdps_def=mdps_def, mdps_serr=mdps_serr):
           eps = {("VSM2", "CF_Mdps_Def"): mdps_def, ("VSM2", "CF_Mdps_SErr"): mdps_serr}
           self.assertEqual(port_allows(eps=eps), panda_allows(mdps_def=mdps_def, mdps_serr=mdps_serr))
+
+  def test_cruise_main_lamp(self):
+    for glow, main, engaged in itertools.product((False, True), repeat=3):
+      with self.subTest(glow=glow, main=main, engaged=engaged):
+        case = panda.TestAvanteMdSafety("setUp")
+        case.setUp()
+        ems6 = case._ems6_msg(main=main, engaged=engaged, glow=glow)
+        self.assertEqual(port_main_lamp(bytes(ems6[0].data[0:8])), panda_main_lamp(case, ems6))
 
   def test_steering_angle_sensor_state(self):
     for stat in range(256):

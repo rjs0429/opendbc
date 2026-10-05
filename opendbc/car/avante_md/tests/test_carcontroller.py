@@ -2,18 +2,25 @@
 import unittest
 
 from opendbc.car import gen_empty_fingerprint, structs
-from opendbc.car.avante_md.avantecan import CLU1, VSM1, vsm1_checksum
+from opendbc.car.avante_md.avantecan import CLU1, CLU1_STALE_NANOS, VSM1, vsm1_checksum
 from opendbc.car.avante_md.carcontroller import AVANTE_CONTROL_READY_STABILIZE_NANOS, CarController
 from opendbc.car.avante_md.follow.command import FollowCommand
 from opendbc.car.avante_md.follow.signals import FollowSignals
 from opendbc.car.avante_md.interface import CarInterface
-from opendbc.car.avante_md.values import CAR, CanBus, CarControllerParams
+from opendbc.car.avante_md.values import CAR, CanBus, CarControllerParams, CruiseParams
 from opendbc.car.common.conversions import Conversions as CV
 
 
 def normal_vsm1():
   dat = bytearray(8)
   dat[1] = 0x08
+  dat[7] = vsm1_checksum(dat)
+  return bytes(dat)
+
+
+def esc_frame(counter: int) -> bytes:
+  dat = bytearray(normal_vsm1())
+  dat[6] = counter
   dat[7] = vsm1_checksum(dat)
   return bytes(dat)
 
@@ -28,14 +35,17 @@ class FakeCarState:
     self.vsm1_rx_raw = normal_vsm1()
     self.vsm1_rx_nanos = 0
     self.vsm1_normal = True
+    self.vsm1_new_frames: list[bytes] = []
     self.openpilot_enabled = False
     self.clu1_rx_raw: bytes | None = None
     self.clu1_rx_nanos = 0
+    self.clu1_new_frames: list[bytes] = []
     self.cruise_long_press = False
     self.cruise_lamp_main = False
     self.cruise_lamp_set = False
     self.cruise_lamps_valid = False
     self.cruise_precond = False
+    self.cruise_precond_urgent = False
     self.follow_signals = FollowSignals()
     self.follow_v_user_kph: float | None = None
     self.out = structs.CarState()
@@ -58,17 +68,19 @@ class TestAvanteMdCruiseSend(unittest.TestCase):
 
   def _step(self, long_press=False, new_frame=True):
     self.now += 10_000_000
+    self.CS.clu1_new_frames = [GENUINE_CLU1] if new_frame else []
     if new_frame:
       self.CS.clu1_rx_raw = GENUINE_CLU1
       self.CS.clu1_rx_nanos = self.now
     self.CS.cruise_long_press = long_press
     self.CS.vsm1_rx_nanos = self.now
+    self.CS.vsm1_new_frames = [self.CS.vsm1_rx_raw]
     _, can_sends = self.controller.update(self.CC.as_reader(), self.CS, self.now)
     return [m for m in can_sends if m.address == CLU1]
 
-  def test_idle_does_not_touch_clu1(self):
+  def test_idle_relays_each_cluster_frame_unchanged(self):
     for _ in range(10):
-      self.assertEqual([], self._step())
+      self.assertEqual([GENUINE_CLU1], [m.dat for m in self._step()])
 
   def test_pressing_copies_each_cluster_frame_once(self):
     self._step()
@@ -77,6 +89,14 @@ class TestAvanteMdCruiseSend(unittest.TestCase):
     self.assertEqual(1, len(self._step()))
     self.assertEqual([], self._step(new_frame=False))
     self.assertEqual(1, len(self._step()))
+
+  def test_stale_cluster_frame_is_not_relayed(self):
+    self._step()
+    self.now += 10_000_000
+    self.CS.clu1_new_frames = [GENUINE_CLU1]
+    self.CS.clu1_rx_nanos = self.now - CLU1_STALE_NANOS - 1
+    _, can_sends = self.controller.update(self.CC.as_reader(), self.CS, self.now)
+    self.assertEqual([], [m for m in can_sends if m.address == CLU1])
 
   def test_no_set_speed_reported_while_disengaged(self):
     self.controller.set_follow_command(FollowCommand(20., 0., False))
@@ -91,11 +111,22 @@ class TestAvanteMdCruiseSend(unittest.TestCase):
     self._step()
     self._step(long_press=True)
     for _ in range(10):
-      self.assertEqual([], self._step())
+      self.assertEqual([GENUINE_CLU1], [m.dat for m in self._step()])
 
   def test_set_speed_displayed_only_while_engaged(self):
     self._step()
     self.assertIsNone(self.controller.cruise_display_kph())
+
+  def test_urgent_loss_reaches_the_cruise(self):
+    self.CS.cruise_lamp_main = self.CS.cruise_lamp_set = True
+    for _ in range(5):
+      self._step()
+    self.assertTrue(self.controller.cruise.armed)
+    self.CS.cruise_precond = False
+    self.CS.cruise_precond_urgent = True
+    for _ in range(CruiseParams.PRECOND_URGENT_NANOS // 10_000_000 + 2):
+      self._step()
+    self.assertFalse(self.controller.cruise.armed)
 
   def test_follow_command_lasts_one_cycle(self):
     self.controller.set_follow_command(FollowCommand(20., 0., False))
@@ -103,7 +134,8 @@ class TestAvanteMdCruiseSend(unittest.TestCase):
     self.assertIsNone(self.controller.follow_command)
 
   def test_injected_frame_only_flips_cruise_bits(self):
-    self._step()
+    for _ in range(CruiseParams.PRECOND_STABLE_NANOS // 10_000_000):
+      self._step()
     self._step(long_press=True)
     sent = self._step()[0].dat
 
@@ -125,8 +157,9 @@ class TestAvanteMdCarController(unittest.TestCase):
     return controller, CC, CS
 
   @staticmethod
-  def _update(controller, CC, CS, now_nanos):
+  def _update(controller, CC, CS, now_nanos, frames=None):
     CS.vsm1_rx_nanos = now_nanos
+    CS.vsm1_new_frames = [CS.vsm1_rx_raw] if frames is None else frames
     return controller.update(CC.as_reader(), CS, now_nanos)
 
   def _update_with_torque(self, torque: float, enabled: bool = False, v_ego_kph: float = 31.):
@@ -139,7 +172,7 @@ class TestAvanteMdCarController(unittest.TestCase):
 
     self.assertEqual(1, len(can_sends))
     self.assertEqual(VSM1, can_sends[0].address)
-    self.assertEqual(CanBus.EPS, can_sends[0].src)
+    self.assertEqual(CanBus.SUB, can_sends[0].src)
     return actuators, vsm1_torque(can_sends[0].dat), CS
 
   def test_positive_openpilot_torque_sends_positive_vsm1_torque(self):
@@ -176,6 +209,43 @@ class TestAvanteMdCarController(unittest.TestCase):
 
     _, can_sends = self._update(controller, CC, CS, AVANTE_CONTROL_READY_STABILIZE_NANOS + 10_000_000)
     self.assertEqual(-2 * CarControllerParams.STEER_DELTA_UP, vsm1_torque(can_sends[0].dat))
+
+  def test_each_esc_frame_is_copied_once(self):
+    controller, CC, CS = self._setup_controller()
+    CC.actuators.torque = -1.
+    self._update(controller, CC, CS, 0)
+    self._update(controller, CC, CS, AVANTE_CONTROL_READY_STABILIZE_NANOS)
+
+    actuators, can_sends = self._update(controller, CC, CS, AVANTE_CONTROL_READY_STABILIZE_NANOS + 10_000_000, [])
+    self.assertEqual([], can_sends)
+    self.assertEqual(-CarControllerParams.STEER_DELTA_UP, actuators.torqueOutputCan)
+
+    _, can_sends = self._update(controller, CC, CS, AVANTE_CONTROL_READY_STABILIZE_NANOS + 20_000_000)
+    self.assertEqual(-2 * CarControllerParams.STEER_DELTA_UP, vsm1_torque(can_sends[0].dat))
+
+  def test_esc_frame_is_relayed_unchanged_once_while_not_steering(self):
+    controller, CC, CS = self._setup_controller()
+    CC.latActive = False
+    _, can_sends = self._update(controller, CC, CS, 0)
+    self.assertEqual([normal_vsm1()], [m.dat for m in can_sends])
+    _, can_sends = self._update(controller, CC, CS, 10_000_000, [])
+    self.assertEqual([], can_sends)
+
+  def test_esc_frames_arriving_together_are_copied_in_order(self):
+    controller, CC, CS = self._setup_controller()
+    CC.latActive = False
+    frames = [esc_frame(counter) for counter in range(3)]
+    sent = [self._update(controller, CC, CS, 0, frames[:2])[1]]
+    sent.append(self._update(controller, CC, CS, 10_000_000, frames[2:])[1])
+    sent.append(self._update(controller, CC, CS, 20_000_000, [])[1])
+    self.assertEqual([[frames[0]], [frames[1]], [frames[2]]], [[m.dat for m in s] for s in sent])
+
+  def test_a_frame_waiting_behind_two_is_dropped(self):
+    controller, CC, CS = self._setup_controller()
+    CC.latActive = False
+    frames = [esc_frame(counter) for counter in range(3)]
+    sent = [self._update(controller, CC, CS, t, frames if t == 0 else [])[1] for t in (0, 10_000_000, 20_000_000)]
+    self.assertEqual([[frames[1]], [frames[2]], []], [[m.dat for m in s] for s in sent])
 
   def test_torque_restarts_after_lat_inactive(self):
     controller, CC, CS = self._setup_controller()
