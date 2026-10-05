@@ -856,18 +856,18 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self._set_prev_torque(0)
     self.assertFalse(self._tx(self._vsm1_msg(0, def_flag=1)))
 
-  def test_vsm1_tx_min_interval_7ms(self):
-    """TX must be blocked if less than 7 ms has elapsed since last TX."""
+  def test_vsm1_tx_min_interval_2ms(self):
+    """TX must be blocked if less than 2 ms has elapsed since last TX."""
     self.safety.set_controls_allowed(True)
     self._set_prev_torque(0)
     self._set_prereqs_normal_and_stabilized(0)
     self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
-    # 6 999 µs — still too soon
-    self.safety.set_timer(106_999)
+    # 1 999 µs — still too soon
+    self.safety.set_timer(101_999)
     self._set_prereqs_normal()
     self.assertFalse(super()._tx(self._vsm1_msg(0, steer_req=0)))
-    # 7 000 µs — exactly at boundary
-    self.safety.set_timer(107_000)
+    # 2 000 µs — exactly at boundary
+    self.safety.set_timer(102_000)
     self._set_prereqs_normal()
     self.assertTrue(super()._tx(self._vsm1_msg(0, steer_req=0)))
 

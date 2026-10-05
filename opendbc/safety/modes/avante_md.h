@@ -28,7 +28,7 @@
 // ── Timing thresholds (microseconds) ─────────────────────────────────────────
 #define AVANTE_MD_STALE_FAST_US     100000U
 #define AVANTE_MD_STALE_10HZ_US     250000U
-#define AVANTE_MD_VSM1_TX_MIN_US    7000U
+#define AVANTE_MD_VSM1_TX_MIN_US    2000U
 #define AVANTE_MD_CLU1_TX_MIN_US    7000U
 #define AVANTE_MD_CLU1_RX_RECENT_US 25000U
 #define AVANTE_MD_CLU1_PRESS_MAX_US 2000000U
@@ -539,7 +539,8 @@ static bool avante_md_vsm1_tx_control_mode_valid(const CANPacket_t *msg) {
   return (steer_req && (ctr_mode == 2U)) || (!steer_req && (ctr_mode == 0U));
 }
 
-// Minimum inter-TX interval: 7 ms.
+// One copy per ESC frame already holds copies to the ESC's rate; the minimum interval only spaces copies that reach
+// panda together.
 static bool avante_md_vsm1_tx_interval_ok(uint32_t now) {
   uint32_t elapsed = safety_get_ts_elapsed(now, avante_md_vsm1_relay.tx_last_time);
   return !avante_md_vsm1_relay.tx_seen || (elapsed >= AVANTE_MD_VSM1_TX_MIN_US);
