@@ -16,7 +16,11 @@ AVANTE_MAX_WHEEL_SPEED_KPH = 220.
 AVANTE_MAX_WHEEL_SPEED_SPREAD_KPH = 20.
 AVANTE_MAX_STEERING_TORQUE_NM = 10.
 AVANTE_MAX_STEERING_EPS_TORQUE_NM = 100.
+# Steering stays off until the car restarts once the MDPS reports a defect this many frames in a row, or ESC frames
+# failing their checksum add up to AVANTE_ESC_CHECKSUM_LATCH_FRAMES, each good frame taking one back. A CAN timeout is
+# never latched: steering comes back with the frames.
 AVANTE_FAULT_PERMANENT_FRAMES = 10
+AVANTE_ESC_CHECKSUM_LATCH_FRAMES = 200
 AVANTE_DRIVER_TORQUE_SIGN = -1  # VSM2 driver torque is right-positive; openpilot expects left-positive.
 # The lamps count while EMS6 is as fresh as panda's own lamp check requires.
 AVANTE_EMS6_STALE_NANOS = 100_000_000
@@ -147,9 +151,7 @@ class CarState(CarStateBase):
     self.can_update_nanos = 0
 
     self.vsm2_fault_count = 0
-    self.vsm1_checksum_invalid_count = 0
-    self.can_invalid_count = 0
-    self.can_valid_seen_once = False
+    self.esc_checksum_failures = 0
     self.steer_fault_permanent = False
 
     self.lat_active = False
@@ -252,17 +254,12 @@ class CarState(CarStateBase):
                                 not can_valid)
 
     self.vsm2_fault_count = self.vsm2_fault_count + 1 if vsm2_fault else 0
-    self.vsm1_checksum_invalid_count = self.vsm1_checksum_invalid_count + 1 if vsm1_checksum_invalid else 0
-    if can_valid:
-      self.can_valid_seen_once = True
-      self.can_invalid_count = 0
-    elif self.can_valid_seen_once:
-      self.can_invalid_count += 1
+    if vsm1_checksum_invalid:
+      self.esc_checksum_failures += 1
     else:
-      self.can_invalid_count = 0
+      self.esc_checksum_failures = max(0, self.esc_checksum_failures - 1)
     if (self.vsm2_fault_count >= AVANTE_FAULT_PERMANENT_FRAMES or
-        self.vsm1_checksum_invalid_count >= AVANTE_FAULT_PERMANENT_FRAMES or
-        self.can_invalid_count >= AVANTE_FAULT_PERMANENT_FRAMES):
+        self.esc_checksum_failures >= AVANTE_ESC_CHECKSUM_LATCH_FRAMES):
       self.steer_fault_permanent = True
     ret.steerFaultPermanent = self.steer_fault_permanent
 

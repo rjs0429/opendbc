@@ -5,7 +5,8 @@ from collections import defaultdict
 from opendbc.can import CANPacker
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.avante_md.avantecan import CLU1, VSM1, VSM1_STALE_NANOS, vsm1_checksum
-from opendbc.car.avante_md.carstate import AVANTE_FAULT_PERMANENT_FRAMES, CarState, MomentaryButtonDoubleClick
+from opendbc.car.avante_md.carstate import AVANTE_ESC_CHECKSUM_LATCH_FRAMES, AVANTE_FAULT_PERMANENT_FRAMES, CarState, \
+                                          MomentaryButtonDoubleClick
 from opendbc.car.avante_md.follow.signals import EMS6
 from opendbc.car.avante_md.values import CruiseParams
 from opendbc.car.avante_md.interface import CarInterface
@@ -75,9 +76,9 @@ class TestAvanteMdCarState(unittest.TestCase):
     self.sub["VSM2"]["CR_Mdps_StrTq"] = 0
     self.sub["VSM2"]["CR_Mdps_OutTq"] = 0
 
-  def _update(self):
+  def _update(self, vsm1=None):
     self.nanos += 10_000_000  # 10 ms
-    self.CS.update_raw_frames([(self.nanos, [(VSM1, normal_vsm1(), CanBus.MAIN)])])
+    self.CS.update_raw_frames([(self.nanos, [(VSM1, vsm1 or normal_vsm1(), CanBus.MAIN)])])
     return self.CS.update(self.parsers)
 
   def _update_no_vsm1(self):
@@ -484,9 +485,7 @@ class TestAvanteMdCarState(unittest.TestCase):
 
   def test_esc_stabilizing_the_car_is_urgent_while_its_frame_is_fresh(self):
     self._update()
-    self.nanos += 10_000_000
-    self.CS.update_raw_frames([(self.nanos, [(VSM1, esc_active_vsm1(), CanBus.MAIN)])])
-    self.CS.update(self.parsers)
+    self._update(esc_active_vsm1())
     self.assertFalse(self.CS.cruise_precond)
     self.assertTrue(self.CS.cruise_precond_urgent)
     while self.nanos - self.CS.vsm1_rx_nanos <= VSM1_STALE_NANOS:
@@ -560,25 +559,31 @@ class TestAvanteMdCarState(unittest.TestCase):
 
     self.assertTrue(ret.steerFaultPermanent)
 
-  def test_startup_can_invalid_does_not_latch_until_valid_seen(self):
+  def test_can_timeout_is_never_latched(self):
+    self._update()
     self.parsers[ParserBus.MAIN].can_valid = False
-    self.parsers[ParserBus.SUB].can_valid = False
-    for _ in range(AVANTE_FAULT_PERMANENT_FRAMES * 2):
+    for _ in range(10 * AVANTE_ESC_CHECKSUM_LATCH_FRAMES):
       ret = self._update()
-
-    self.assertFalse(ret.steerFaultPermanent)
-    self.assertFalse(self.CS.can_valid_seen_once)
-
+      self.assertTrue(ret.steerFaultTemporary)
+      self.assertFalse(ret.steerFaultPermanent)
     self.parsers[ParserBus.MAIN].can_valid = True
-    self.parsers[ParserBus.SUB].can_valid = True
     ret = self._update()
+    self.assertFalse(ret.steerFaultTemporary)
     self.assertFalse(ret.steerFaultPermanent)
-    self.assertTrue(self.CS.can_valid_seen_once)
 
-    self.parsers[ParserBus.MAIN].can_valid = False
-    for _ in range(AVANTE_FAULT_PERMANENT_FRAMES):
-      ret = self._update()
-
+  def test_esc_checksum_failures_latch_once_they_add_up(self):
+    corrupt = bytearray(normal_vsm1())
+    corrupt[7] ^= 0xFF
+    for bad, good in ((150, 100), (AVANTE_ESC_CHECKSUM_LATCH_FRAMES - 51, 0)):
+      for _ in range(bad):
+        ret = self._update(bytes(corrupt))
+        self.assertTrue(ret.steerFaultTemporary)
+      for _ in range(good):
+        ret = self._update()
+    self.assertFalse(ret.steerFaultPermanent)
+    ret = self._update(bytes(corrupt))
+    self.assertTrue(ret.steerFaultPermanent)
+    ret = self._update()
     self.assertTrue(ret.steerFaultPermanent)
 
   # ── Cruise state ──────────────────────────────────────────────────────────────
