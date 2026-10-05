@@ -34,6 +34,7 @@
 #define AVANTE_MD_CLU1_PRESS_MAX_US 2000000U
 #define AVANTE_MD_CLU1_MUTE_US      1000000U
 #define AVANTE_MD_CLU1_RELEASE_US   60000U
+#define AVANTE_MD_MAIN_ANSWER_US    1000000U
 #define AVANTE_MD_OP_VSM1_RECENT_US 40000U
 #define AVANTE_MD_OP_CLU1_RECENT_US 50000U
 #define AVANTE_MD_STABILIZE_US      100000U
@@ -133,6 +134,10 @@ static uint32_t avante_md_clu1_mute_start        = 0U;
 static bool     avante_md_clu1_main_sent         = false;
 // The MAIN the ECM now hears began while the ECM showed the cruise main on, so it switches the cruise off.
 static bool     avante_md_clu1_main_off          = false;
+// The last MAIN edge until the lamp answers it, and the lamp when it was sent.
+static bool     avante_md_clu1_main_unanswered   = false;
+static bool     avante_md_clu1_main_edge_lamp    = false;
+static uint32_t avante_md_clu1_main_edge_time    = 0U;
 
 // ── TX-block stabilization tracking ──────────────────────────────────────────
 static bool     avante_md_block_seen      = false;
@@ -652,9 +657,16 @@ static bool avante_md_clu1_tx_buttons_ok(const CANPacket_t *msg, uint32_t now, b
   bool    new_press = !avante_md_clu1_pressing ||
                       (safety_get_ts_elapsed(now, avante_md_clu1_pressed_last_time) >= AVANTE_MD_CLU1_RELEASE_US);
   // The ECM toggles the main on every MAIN edge it hears: after a copy without MAIN, or once it has heard the
-  // cluster's own frame. Each edge is judged by the lamp.
+  // cluster's own frame. Each edge is judged by the lamp, which shows a toggle only some time after it: until the lamp
+  // has answered the last edge, or the wait for it has run out, that edge may already have switched the main off.
   bool    main_edge = sw_main && (new_press || !avante_md_clu1_main_sent || !avante_md_clu1_relay.holding);
-  bool    main_off  = main_edge ? avante_md_cruise_main_lamp_on(now) : avante_md_clu1_main_off;
+  bool    lamp_on   = avante_md_cruise_main_lamp_on(now);
+  if (avante_md_clu1_main_unanswered &&
+      ((lamp_on != avante_md_clu1_main_edge_lamp) ||
+       (safety_get_ts_elapsed(now, avante_md_clu1_main_edge_time) >= AVANTE_MD_MAIN_ANSWER_US))) {
+    avante_md_clu1_main_unanswered = false;
+  }
+  bool    main_off  = main_edge ? (lamp_on && !avante_md_clu1_main_unanswered) : avante_md_clu1_main_off;
   bool    turn_off  = pressed && (sw_state != AVANTE_MD_CLU1_SW_SET) && (!sw_main || main_off);
 
   bool ok = (sw_state == 0U) || (sw_state == AVANTE_MD_CLU1_SW_SET) || (sw_state == AVANTE_MD_CLU1_SW_CANCEL);
@@ -675,7 +687,10 @@ static bool avante_md_clu1_tx_buttons_ok(const CANPacket_t *msg, uint32_t now, b
   if (ok) {
     avante_md_clu1_main_sent = sw_main;
     if (main_edge) {
-      avante_md_clu1_main_off = main_off;
+      avante_md_clu1_main_off        = main_off;
+      avante_md_clu1_main_unanswered = true;
+      avante_md_clu1_main_edge_lamp  = lamp_on;
+      avante_md_clu1_main_edge_time  = now;
     }
   }
 
@@ -886,6 +901,9 @@ static void avante_md_reset_state(void) {
   avante_md_clu1_mute_start        = 0U;
   avante_md_clu1_main_sent         = false;
   avante_md_clu1_main_off          = false;
+  avante_md_clu1_main_unanswered   = false;
+  avante_md_clu1_main_edge_lamp    = false;
+  avante_md_clu1_main_edge_time    = 0U;
   avante_md_steer_req_violation_latched = false;
 
   avante_md_block_seen      = false;

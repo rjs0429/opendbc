@@ -502,9 +502,20 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.safety.set_timer(last_copy + 58_000)  # still within the press
     self.assertFalse(self._tx(self._clu1_tx_msg(payload, sw_main=1)))
 
-  def test_main_edge_while_the_lamp_is_still_on_switches_off(self):
+  def test_main_edge_before_the_lamp_answers_cannot_switch_off(self):
     self._main_switched_off()
     self.assertTrue(self._cruise_tx(gear_drive=False, main_lamp=True))
+    self.assertFalse(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+
+  def test_main_switches_off_once_the_lamp_had_its_time_to_answer(self):
+    self._main_switched_off()
+    for _ in range(50):  # 1 s with the lamp still on
+      self._cruise_rx(main_lamp=True, gear_drive=False)
+    self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
+
+  def test_main_is_judged_by_the_lamp_again_once_the_lamp_answered(self):
+    self._main_switched_off()
+    self.assertTrue(self._cruise_tx(gear_drive=False))
     self.assertTrue(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
 
   def test_main_after_a_quiet_gap_is_judged_by_the_lamp(self):
