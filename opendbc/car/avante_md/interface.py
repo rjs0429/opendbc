@@ -25,12 +25,14 @@ class CarInterface(CarInterfaceBase):
 
     ret.steerControlType = structs.CarParams.SteerControlType.torque
     ret.steerAtStandstill = True
-    ret.steerActuatorDelay = 0.1
+    ret.steerActuatorDelay = 0.2
     ret.steerLimitTimer = 0.8
     ret.minSteerSpeed = 0.
     ret.centerToFront = ret.wheelbase * 0.4
 
-    CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning, steering_angle_deadzone_deg=1.0)
+    CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+    # Lateral acceleration at zero torque on this car. Torque learning is off, so it is not learned online.
+    ret.lateralTuning.torque.latAccelOffset = -0.25
 
     return ret
 
