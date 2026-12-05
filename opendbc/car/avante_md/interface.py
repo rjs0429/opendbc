@@ -25,7 +25,7 @@ class CarInterface(CarInterfaceBase):
 
     ret.steerControlType = structs.CarParams.SteerControlType.torque
     ret.steerAtStandstill = True
-    ret.steerActuatorDelay = 0.2
+    ret.steerActuatorDelay = 0.1
     ret.steerLimitTimer = 0.8
     ret.minSteerSpeed = 0.
     ret.centerToFront = ret.wheelbase * 0.4
