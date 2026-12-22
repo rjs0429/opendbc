@@ -266,6 +266,72 @@ class TestAvanteMdCarController(unittest.TestCase):
     _, can_sends = self._update(controller, CC, CS, AVANTE_CONTROL_READY_STABILIZE_NANOS + 240_000_000)
     self.assertEqual(-CarControllerParams.STEER_DELTA_UP, vsm1_torque(can_sends[0].dat))
 
+  def _steering_while_engaged(self):
+    controller, CC, CS = self._setup_controller()
+    CC.enabled = True
+    CC.actuators.torque = -1.
+    self._update(controller, CC, CS, 0)
+    self.now = AVANTE_CONTROL_READY_STABILIZE_NANOS
+    self._torques(controller, CC, CS, 29)
+    return controller, CC, CS
+
+  def _torques(self, controller, CC, CS, frames: int) -> list[int]:
+    """The torque before these frames, then the one each of them sends."""
+    torques = [controller.apply_torque_last]
+    for _ in range(frames):
+      actuators, can_sends = self._update(controller, CC, CS, self.now)
+      torques.append(vsm1_torque(can_sends[0].dat))
+      self.assertEqual(torques[-1], actuators.torqueOutputCan)
+      self.assertAlmostEqual(torques[-1] * CarControllerParams.STEER_COMMAND_SIGN / CarControllerParams.STEER_MAX, actuators.torque)
+      self.now += 10_000_000
+    return torques
+
+  def test_withheld_steering_fades_out_while_engaged(self):
+    controller, CC, CS = self._steering_while_engaged()
+    CC.latActive = False
+    torques = self._torques(controller, CC, CS, 40)
+    steps = [b - a for a, b in zip(torques, torques[1:], strict=False)]
+
+    self.assertLess(torques[1], 0)
+    self.assertEqual(0, torques[-1])
+    self.assertGreaterEqual(min(steps), 0)
+    self.assertLessEqual(max(steps), CarControllerParams.STEER_DELTA_DOWN)
+    _, can_sends = self._update(controller, CC, CS, self.now)
+    self.assertEqual(normal_vsm1(), can_sends[0].dat)
+
+  def test_steering_back_during_the_fade_goes_on_from_it(self):
+    controller, CC, CS = self._steering_while_engaged()
+    CC.latActive = False
+    torques = self._torques(controller, CC, CS, 3)
+    CC.latActive = True
+    torques += self._torques(controller, CC, CS, 60)[1:]
+    steps = [b - a for a, b in zip(torques, torques[1:], strict=False)]
+
+    self.assertLessEqual(max(steps), CarControllerParams.STEER_DELTA_DOWN)
+    self.assertGreaterEqual(min(steps), -CarControllerParams.STEER_DELTA_UP)
+    self.assertLess(torques[-1], torques[0])
+
+  def test_any_other_loss_ends_the_torque_at_once(self):
+    def disengage(CC, CS):
+      CC.enabled = CC.latActive = False
+
+    losses = {
+      "disengaged": disengage,
+      "ESC active": lambda CC, CS: setattr(CS, "vsm1_normal", False),
+      "temporary fault": lambda CC, CS: setattr(CS.out, "steerFaultTemporary", True),
+      "permanent fault": lambda CC, CS: setattr(CS.out, "steerFaultPermanent", True),
+    }
+    for name, lose in losses.items():
+      for lat_active in (True, False):
+        with self.subTest(name, lat_active=lat_active):
+          controller, CC, CS = self._steering_while_engaged()
+          self.assertLess(controller.apply_torque_last, 0)
+          CC.latActive = lat_active
+          lose(CC, CS)
+          actuators, can_sends = self._update(controller, CC, CS, self.now)
+          self.assertEqual(0, actuators.torqueOutputCan)
+          self.assertEqual([normal_vsm1()], [m.dat for m in can_sends])
+
 
 if __name__ == "__main__":
   unittest.main()

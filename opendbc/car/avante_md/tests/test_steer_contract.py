@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Every VSM1 copy the car controller sends must pass panda safety, also while the driver turns against full torque."""
+"""Every VSM1 copy the car controller sends must pass panda safety, also while the driver turns against full torque
+and while steering is withheld."""
 import unittest
 
 from opendbc.car import gen_empty_fingerprint, structs
@@ -14,14 +15,14 @@ FRAME_US = 10_000
 
 
 class TestSteerContract(unittest.TestCase):
-  def _rejected_frames(self, sign: int) -> list[int]:
+  def _rejected_frames(self, sign: int, withheld: tuple[range, ...] = ()) -> list[int]:
     p = panda.TestAvanteMdSafety("setUp")
     p.setUp()
     p._set_prereqs_normal_and_stabilized(0)
     CP = CarInterface.get_params(CAR.AVANTE_MD_2012, gen_empty_fingerprint(), [], False, False, False)
     controller = CarController({}, CP)
     CC = structs.CarControl.new_message()
-    CC.latActive = True
+    CC.enabled = True
     CC.actuators.torque = float(sign)
     CS = FakeCarState()
     rejected = []
@@ -31,6 +32,7 @@ class TestSteerContract(unittest.TestCase):
       p.safety.set_timer(t_us)
       # full torque by frame 100; the driver then grabs the wheel against it within 50 ms and lets go at frame 200
       driver = -sign * min(600, (frame - 100) * 120) if 100 <= frame < 200 else 0
+      CC.latActive = not any(frame in r for r in withheld)
       p._last_driver_torque = driver
       CS.out.steeringTorque = driver
       p._set_prereqs_normal(skip="VSM1")
@@ -49,6 +51,13 @@ class TestSteerContract(unittest.TestCase):
     for sign in (1, -1):
       with self.subTest(sign=sign):
         self.assertEqual([], self._rejected_frames(sign))
+
+  def test_steering_withheld_while_engaged(self):
+    # with and without the driver turning against it, each time back during the fade and after it
+    withheld = (range(90, 95), range(130, 135), range(170, 215), range(250, 295))
+    for sign in (1, -1):
+      with self.subTest(sign=sign):
+        self.assertEqual([], self._rejected_frames(sign, withheld))
 
 
 if __name__ == "__main__":
