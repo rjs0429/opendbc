@@ -3,15 +3,56 @@
 import itertools
 import unittest
 
-from opendbc.can import CANParser
+from opendbc.can import CANPacker, CANParser
+from opendbc.car import gen_empty_fingerprint
+from opendbc.car.avante_md.interface import CarInterface
 from opendbc.car.avante_md.tests import test_carstate as port
-from opendbc.car.avante_md.values import AVANTE_MD_DBC, CanBus
+from opendbc.car.avante_md.values import AVANTE_MD_DBC, CAR, CanBus
+from opendbc.car.structs import CarParams
+from opendbc.safety import DLC_TO_LEN
 from opendbc.safety.tests import common
 from opendbc.safety.tests import test_avante_md as panda
 
 STABILIZE_US = 100_000
+VSM1 = 0x164
 CLU2 = 0x690
 EMS6 = 0x260
+
+
+class SameFrames:
+  """The port and panda hearing the same frames: every message once each 10 ms."""
+
+  def __init__(self):
+    self.msgs = panda.TestAvanteMdSafety("setUp")
+    self.msgs.setUp()
+    self.safety = self.msgs.safety
+    CP = CarInterface.get_params(CAR.AVANTE_MD_2012, gen_empty_fingerprint(), [], False, False, False)
+    self.CI = CarInterface(CP)
+    self.us = 0
+    self.run(20)
+
+  def hear(self, skip=None, extra=(), **replaced):
+    self.us += 10_000
+    self.safety.set_timer(self.us)
+    msgs = (*self.msgs._prereq_msgs(), ("EMS6", self.msgs._ems6_msg))
+    frames = [*extra, *(replaced[name] if name in replaced else msg() for name, msg in msgs if name != skip)]
+    for f in frames:
+      self.safety.safety_fwd_hook(f.bus, f.addr)
+      self.safety.safety_rx_hook(f)
+    can = [(f.addr, bytes(f.data[0:DLC_TO_LEN[f.data_len_code]]), f.bus) for f in frames]
+    self.CS = self.CI.update([(self.us * 1000, can)])
+
+  def run(self, n):
+    for _ in range(n):
+      self.hear()
+
+  @property
+  def port_allows(self) -> bool:
+    return self.CI.CS.should_be_active
+
+  @property
+  def panda_allows(self) -> bool:
+    return bool(self.safety.get_controls_allowed())
 
 
 def port_allows(tcu1=5, tcu2=3, clu1=None, clu2=None, eps=None) -> bool:
@@ -112,6 +153,79 @@ class TestAvanteMdSafetyAgreement(unittest.TestCase):
     for stat in range(256):
       with self.subTest(stat=stat):
         self.assertEqual(port_allows(eps={("SAS1", "SAS_Stat"): stat}), panda_allows(sas_stat=stat))
+
+  def test_message_gone_quiet(self):
+    for name in [name for name, _ in SameFrames().msgs._prereq_msgs()]:
+      with self.subTest(msg=name):
+        bus = SameFrames()
+        self.assertTrue(bus.port_allows and bus.panda_allows)
+        for _ in range(40):
+          bus.hear(skip=name)
+          if name == "VSM1":  # its limit is tighter on the port
+            self.assertLessEqual(bus.port_allows, bus.panda_allows)
+          else:
+            self.assertEqual(bus.port_allows, bus.panda_allows)
+        self.assertFalse(bus.port_allows)
+
+  def test_joined_buses(self):
+    for addr in (VSM1, EMS6):
+      with self.subTest(addr=hex(addr)):
+        bus = SameFrames()
+        bus.hear(extra=[common.make_msg(CanBus.SUB, addr, 8, bytes(8))])
+        self.assertFalse(bus.port_allows)
+        self.assertFalse(bus.panda_allows)
+        for _ in range(200):
+          bus.hear()
+          self.assertLessEqual(bus.CI.CS.lat_active, bus.panda_allows)
+        self.assertTrue(bus.CI.CS.lat_active)
+
+  def test_engaging_waits_for_a_clean_check_after_the_split(self):
+    """panda checks its messages once a second, here for the first time right after the split."""
+    bus = SameFrames()
+    bus.hear(extra=[common.make_msg(CanBus.SUB, VSM1, 8, bytes(8))])
+    bus.safety.set_safety_hooks(CarParams.SafetyModel.avanteMd, 0)
+    for frame in range(200):
+      if frame % 100 == 0:
+        bus.safety.safety_tick_current_safety_config()
+        clean = bus.safety.safety_config_valid()
+      bus.hear()
+      self.assertLessEqual(bus.CI.CS.lat_active, clean)
+    self.assertTrue(bus.CI.CS.lat_active)
+
+  def test_esc_idle_state(self):
+    """Every bit of the ESC's idle VSM1 flipped, with the checksum left alone and made up for it."""
+    bus = SameFrames()
+    for byte, bit, fixed in itertools.product(range(8), range(8), (False, True)):
+      with self.subTest(byte=byte, bit=bit, fixed=fixed):
+        dat = bytearray(bus.msgs._esc_vsm1_msg().data[0:8])
+        dat[byte] ^= 1 << bit
+        if fixed:
+          dat[7] = bus.msgs._vsm_xor_checksum(dat)
+        bus.hear(VSM1=common.make_msg(CanBus.MAIN, VSM1, 8, bytes(dat)))
+        self.assertEqual(bus.port_allows, bus.panda_allows)
+        bus.run(15)
+        self.assertTrue(bus.port_allows and bus.panda_allows)
+
+  def test_driver_torque(self):
+    bus = SameFrames()
+    for torque in range(-1000, 1001, 40):
+      with self.subTest(torque=torque):
+        for _ in range(common.MAX_SAMPLE_VALS):
+          bus.hear(VSM2=bus.msgs._vsm2_msg(torque=torque))
+        self.assertEqual(bus.safety.get_torque_driver_min(), bus.safety.get_torque_driver_max())
+        self.assertEqual(bus.CS.steeringTorque, bus.safety.get_torque_driver_max())
+
+  def test_wheel_speed(self):
+    bus = SameFrames()
+    packer = CANPacker(AVANTE_MD_DBC)
+    for kph in range(0, 201, 10):
+      with self.subTest(kph=kph):
+        wheels = {"WHEEL_FL": kph, "WHEEL_FR": kph + 1.5, "WHEEL_RL": kph + 0.25, "WHEEL_RR": kph + 3}
+        addr, dat, src = packer.make_can_msg("TCS5", CanBus.MAIN, wheels)
+        for _ in range(common.MAX_SAMPLE_VALS):
+          bus.hear(TCS5=common.make_msg(src, addr, 8, bytes(dat)))
+        self.assertAlmostEqual(bus.CS.vEgoRaw, bus.safety.get_vehicle_speed_max(), delta=0.01)
+        self.assertAlmostEqual(bus.CS.vEgoRaw, bus.safety.get_vehicle_speed_min(), delta=0.01)
 
 
 if __name__ == "__main__":

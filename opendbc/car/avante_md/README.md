@@ -27,6 +27,9 @@ heard for a moment, panda relays and sends nothing and controls are not allowed,
 carries on by itself once the harness splits the buses again. If panda's firmware hangs, the harness keeps the buses
 split until the comma device restarts.
 
+The port reads the steering prerequisites from the same messages as panda and with the same time limits (a tighter one
+for VSM1), joined buses included, so openpilot disengages with a chime when panda stops the torque.
+
 ## Upstream registration points
 
 Everything else is in this directory, `dbc/hyundai_avante_2012.dbc`, `safety/modes/avante_md.h` and
@@ -59,10 +62,12 @@ read what upstream changed in `car/hyundai/`, `car/interfaces.py`, `car/structs.
 | Test | Guards |
 |---|---|
 | `test_registration.py` | safety number matches between capnp and C, unused upstream, accepted by panda |
-| `test_safety_agreement.py` | the port and panda safety agree on gear, doors, seatbelt, parking brake, MDPS faults, SAS state and the cruise main lamp |
+| `test_safety_agreement.py` | the port and panda safety agree on gear, doors, seatbelt, parking brake, MDPS faults, SAS state, the ESC's idle state, driver torque, wheel speed and the cruise main lamp, and on when a quiet message or joined buses end steering |
 | `test_steer_contract.py` | panda safety passes every VSM1 copy the car controller sends, also while the driver turns against full torque |
 | `test_tx_contract.py` | panda safety passes every CLU1 copy the cruise buttons produce in the follow scenarios and while a prerequisite is lost, with messages fed every control frame and at the bus rates measured on the car in both cluster phases, and the powertrain hears each cluster frame once after the relay starts and every release before the next press |
 
 ## Known issue
 
-Not yet cross-checked between the port and panda: VSM1 normal state, VSM2 driver torque and TCS5 wheel speed.
+Only panda checks the alive counters, and the checksums of messages other than VSM1. If nothing but one of those stays
+bad, the torque stops before openpilot disengages, which it does within about two seconds with a controls mismatch. One
+that is bad only now and then can cut the torque again and again without a disengagement.

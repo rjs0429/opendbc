@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 import unittest
 from collections import defaultdict
+from unittest import mock
 
 from opendbc.can import CANPacker
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.avante_md.avantecan import CLU1, VSM1, VSM1_STALE_NANOS, vsm1_checksum
-from opendbc.car.avante_md.carstate import AVANTE_ESC_CHECKSUM_LATCH_FRAMES, AVANTE_FAULT_PERMANENT_FRAMES, CarState, \
-                                          MomentaryButtonDoubleClick
+from opendbc.car.avante_md.carstate import AVANTE_ESC_CHECKSUM_LATCH_FRAMES, AVANTE_FAULT_PERMANENT_FRAMES, AVANTE_RX_LIMIT_NANOS, \
+                                          AVANTE_SETTLE_NANOS, CarState, MomentaryButtonDoubleClick
 from opendbc.car.avante_md.follow.signals import EMS6
 from opendbc.car.avante_md.values import CruiseParams
 from opendbc.car.avante_md.interface import CarInterface
@@ -15,6 +16,9 @@ from opendbc.car.common.conversions import Conversions as CV
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
+
+# every message panda needs besides VSM1; the parsers are fake, so only their arrival counts
+OTHER_FRAMES = [(addr, bytes(8), bus) for bus, addr in AVANTE_RX_LIMIT_NANOS]
 
 
 class FakeCANParser:
@@ -76,14 +80,14 @@ class TestAvanteMdCarState(unittest.TestCase):
     self.sub["VSM2"]["CR_Mdps_StrTq"] = 0
     self.sub["VSM2"]["CR_Mdps_OutTq"] = 0
 
-  def _update(self, vsm1=None):
+  def _update(self, vsm1=None, crossed=()):
     self.nanos += 10_000_000  # 10 ms
-    self.CS.update_raw_frames([(self.nanos, [(VSM1, vsm1 or normal_vsm1(), CanBus.MAIN)])])
+    self.CS.update_raw_frames([(self.nanos, [*OTHER_FRAMES, (VSM1, vsm1 or normal_vsm1(), CanBus.MAIN), *crossed])])
     return self.CS.update(self.parsers)
 
   def _update_no_vsm1(self):
     self.nanos += 10_000_000
-    self.CS.update_raw_frames([(self.nanos, [])])
+    self.CS.update_raw_frames([(self.nanos, OTHER_FRAMES)])
     return self.CS.update(self.parsers)
 
   def _eco_double_click(self):
@@ -139,6 +143,13 @@ class TestAvanteMdCarState(unittest.TestCase):
   def test_short_press_does_not_request_cruise(self):
     self._update()
     self.assertFalse(self._eco_hold(500_000_000))
+
+  def test_a_hold_just_too_short_for_the_cruise_does_not_count_towards_the_next_press(self):
+    with mock.patch("opendbc.car.avante_md.carstate.time.monotonic", lambda: self.nanos * 1e-9):
+      self._update()
+      self.assertFalse(self._eco_hold(CruiseParams.HOLD_NANOS - 5 * 10_000_000))
+      self.assertTrue(self._eco_hold(CruiseParams.HOLD_NANOS + 5 * 10_000_000))
+      self.assertTrue(self.CS.openpilot_requested)
 
   # ── Interface params ──────────────────────────────────────────────────────────
 
@@ -451,20 +462,28 @@ class TestAvanteMdCarState(unittest.TestCase):
       self._update()
     self.assertFalse(self.CS.cruise_lamps_valid)
 
-  def test_joined_buses_break_the_cruise_prerequisites(self):
+  def test_joined_buses_are_a_steering_fault(self):
     """The ESC's VSM1 or the ECM's EMS6 on the sub bus, as panda reads it."""
     for addr, dat in ((VSM1, normal_vsm1()), (EMS6, bytes(8))):
       with self.subTest(addr=hex(addr)):
         self.setUp()
         self._update()
         self.assertTrue(self.CS.cruise_precond)
-        self.nanos += 10_000_000
-        self.CS.update_raw_frames([(self.nanos, [(VSM1, normal_vsm1(), CanBus.MAIN), (addr, dat, CanBus.SUB)])])
-        self.CS.update(self.parsers)
+        ret = self._update(crossed=[(addr, dat, CanBus.SUB)])
+        self.assertTrue(ret.steerFaultTemporary)
         self.assertFalse(self.CS.cruise_precond)
         for _ in range(6):
-          self._update()
+          ret = self._update()
+        self.assertFalse(ret.steerFaultTemporary)
         self.assertTrue(self.CS.cruise_precond)
+
+  def test_engaging_waits_after_the_buses_split(self):
+    self._update(crossed=[(VSM1, normal_vsm1(), CanBus.SUB)])
+    split = self.nanos
+    while self.nanos - split < AVANTE_SETTLE_NANOS:
+      ret = self._update()
+      self.assertFalse(ret.buttonEnable)
+    self.assertTrue(self._update().buttonEnable)
 
   def test_urgent_cruise_causes(self):
     self._update()

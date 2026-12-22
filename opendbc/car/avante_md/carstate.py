@@ -1,15 +1,25 @@
+import math
 import time
 
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.avante_md.avantecan import CLU1, VSM1, VSM1_STALE_NANOS, vsm1_checksum_valid, vsm1_is_normal_state
 from opendbc.car.avante_md.follow.policy import wheel_from_cluster
-from opendbc.car.avante_md.follow.signals import EMS6, WATCHED as FOLLOW_ADDRS, FollowSignalDecoder, FollowSignals
+from opendbc.car.avante_md.follow.signals import EMS6, ESP2, TCU2, WATCHED as FOLLOW_ADDRS, FollowSignalDecoder, FollowSignals
 from opendbc.car.avante_md.values import CanBus, CarControllerParams, CruiseParams, DBC, ParserBus
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 
 ButtonType = structs.CarState.ButtonEvent.Type
+
+TCS1 = 0x153
+VSM2 = 0x165
+TCS5 = 0x1F1
+SAS1 = 0x2B0
+TCU1 = 0x43F
+WHL_PUL = 0x4B1
+MDPS1 = 0x5E4
+CLU2 = 0x690
 
 AVANTE_VALID_SAS_STAT = 7
 AVANTE_MAX_WHEEL_SPEED_KPH = 220.
@@ -24,9 +34,27 @@ AVANTE_ESC_CHECKSUM_LATCH_FRAMES = 200
 AVANTE_DRIVER_TORQUE_SIGN = -1  # VSM2 driver torque is right-positive; openpilot expects left-positive.
 # The lamps count while EMS6 is as fresh as panda's own lamp check requires.
 AVANTE_EMS6_STALE_NANOS = 100_000_000
+# panda allows steering only while each of these keeps arriving within its limit. The same goes for VSM1, whose limit
+# here is the tighter VSM1_STALE_NANOS.
+AVANTE_RX_LIMIT_NANOS = {
+  (CanBus.MAIN, TCS1): 100_000_000,
+  (CanBus.MAIN, TCS5): 100_000_000,
+  (CanBus.MAIN, ESP2): 100_000_000,
+  (CanBus.MAIN, WHL_PUL): 100_000_000,
+  (CanBus.MAIN, TCU1): 100_000_000,
+  (CanBus.MAIN, TCU2): 100_000_000,
+  (CanBus.SUB, VSM2): 100_000_000,
+  (CanBus.SUB, SAS1): 100_000_000,
+  (CanBus.SUB, CLU1): 100_000_000,
+  (CanBus.SUB, MDPS1): 250_000_000,
+  (CanBus.SUB, CLU2): 250_000_000,
+}
 # panda stops relaying for this long after the ESC's VSM1 or the ECM's EMS6 shows up on the sub bus (the harness
 # joined the buses).
 AVANTE_JOINED_NANOS = 50_000_000
+# panda checks once a second that every message arrives, so right after the harness splits the buses it can report some
+# as missing until the next check. Engaging waits that out.
+AVANTE_SETTLE_NANOS = 1_500_000_000
 
 
 class MomentaryButtonDoubleClick:
@@ -78,10 +106,10 @@ class MomentaryButtonDoubleClick:
           double_click = True
           self._last_click_time = None
         else:
-          # Timeout expired before second press: report first as single, start new sequence.
+          # Timeout expired before the second edge: report the first as single. Only a press starts a new sequence.
           single_click = True
-          self._last_click_time = now
-      else:
+          self._last_click_time = None
+      elif current_btn:
         self._last_click_time = now
     elif self._last_click_time is not None:
       if (now - self._last_click_time) > self.DOUBLE_CLICK_INTERVAL:
@@ -149,6 +177,7 @@ class CarState(CarStateBase):
     self.vsm1_new_frames: list[bytes] = []
     self.clu1_new_frames: list[bytes] = []
     self.can_update_nanos = 0
+    self.rx_nanos: dict[tuple[int, int], int] = {}
 
     self.vsm2_fault_count = 0
     self.esc_checksum_failures = 0
@@ -181,6 +210,8 @@ class CarState(CarStateBase):
     for t, frames in can_packets:
       self.can_update_nanos = max(self.can_update_nanos, t)
       for addr, dat, src in frames:
+        if (src, addr) in AVANTE_RX_LIMIT_NANOS:
+          self.rx_nanos[src, addr] = t
         if len(dat) != 8:
           continue
         if src == CanBus.MAIN:
@@ -246,11 +277,17 @@ class CarState(CarStateBase):
     vsm1_checksum_invalid = not vsm1_stale and not vsm1_checksum_valid(self.vsm1_rx_raw)
 
     can_valid = cp_main.can_valid and cp_sub.can_valid
+    quiet = any(self.can_update_nanos - self.rx_nanos.get(msg, -math.inf) > limit
+                for msg, limit in AVANTE_RX_LIMIT_NANOS.items())
+    since_joined = self.can_update_nanos - self.joined_nanos if self.joined_nanos is not None else math.inf
+    joined = since_joined <= AVANTE_JOINED_NANOS
     ret.steerFaultTemporary = (not sas_valid or
                                 vsm2_fault or
                                 not vsm2_torque_valid or
                                 vsm1_stale or
                                 not self.vsm1_normal or
+                                quiet or
+                                joined or
                                 not can_valid)
 
     self.vsm2_fault_count = self.vsm2_fault_count + 1 if vsm2_fault else 0
@@ -325,14 +362,14 @@ class CarState(CarStateBase):
     # The lamps need only the ECM's own frame: a quiet sub bus must not hide whether the cruise is on.
     ems6_nanos = self.follow_decoder.last_nanos(EMS6)
     self.cruise_lamps_valid = ems6_nanos is not None and self.can_update_nanos - ems6_nanos <= AVANTE_EMS6_STALE_NANOS
-    joined = self.joined_nanos is not None and self.can_update_nanos - self.joined_nanos <= AVANTE_JOINED_NANOS
     # panda needs the same prerequisites as steering for every button but those that switch the cruise off
-    self.cruise_precond = can_valid and not unsafe_vehicle_state and not ret.steerFaultTemporary and not joined
+    self.cruise_precond = not unsafe_vehicle_state and not ret.steerFaultTemporary
     # the driver means to stop, or the ESC is stabilizing the car
     esc_active = not vsm1_stale and not self.vsm1_normal
     self.cruise_precond_urgent = ret.parkingBrake or not forward_gear or esc_active
 
-    effective_active = should_be_active and self.openpilot_requested
+    settled = since_joined > AVANTE_SETTLE_NANOS
+    effective_active = should_be_active and self.openpilot_requested and settled
     button_events = []
     if self.lat_active and not effective_active:
       button_events.append(structs.CarState.ButtonEvent(type=ButtonType.cancel, pressed=False))

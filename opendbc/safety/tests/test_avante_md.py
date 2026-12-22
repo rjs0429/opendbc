@@ -154,6 +154,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     dat = bytearray(8)
     dat[0] = raw & 0xFF
     dat[1] = (raw >> 8) & 0xF
+    dat[2] = 0x80  # no MDPS output torque
     dat[3] = (1 if def_flag else 0) | ((1 if serr_flag else 0) << 1)
     dat[6] = cnt & 0xF  # alive counter (lower nibble); rx_check validates this
     dat[7] = self._vsm_xor_checksum(dat)
