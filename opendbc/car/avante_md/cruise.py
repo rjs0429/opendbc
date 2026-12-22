@@ -35,9 +35,9 @@ class CruiseStateMachine:
   effect the caller verifies from the speed. RES is never pressed.
 
   Once a driver engagement reaches ACTIVE the machine is armed: the follow logic may cancel into COAST and
-  set again later. The session ends, and the cruise is switched off, on a brake, the driver's long press or a
-  lasting loss of the vehicle prerequisites. Nothing is ever set again without an armed session or a driver
-  engagement in progress.
+  set again later. The session, or an engagement still on its way to ACTIVE, ends and the cruise is switched off on a
+  brake, the driver's long press or a lasting loss of the vehicle prerequisites. Nothing is ever set again without an
+  armed session or a driver engagement in progress.
 
   While the prerequisites are lost, panda passes only the buttons that switch the cruise off (CANCEL, and MAIN while
   the main is on): nothing is set, trimmed or switched on, and a MAIN press under way is let go for the lamp to decide.
@@ -200,7 +200,7 @@ class CruiseStateMachine:
     self.cancel_unsupported = self._cancel_unsupported_since is not None
 
     lasting_loss = self._update_precond(now, precond, urgent)
-    if lasting_loss and (self.armed or self._engaging):
+    if (lasting_loss or brake is True) and (self.armed or self._engaging):
       self._disarm()
       self._off_due = True
 
@@ -229,11 +229,8 @@ class CruiseStateMachine:
         self._switch_off(now)
         return
 
-    if self._session_over(brake):
-      if self.state == CruiseState.PRESS_MAIN_OFF:
-        self._disarm()
-      else:
-        self._switch_off(now)
+    if brake is None and self._needs_brake():
+      self._switch_off(now)
       return
 
     if self.state == CruiseState.INIT:
@@ -418,16 +415,12 @@ class CruiseStateMachine:
         self._main_attempts = 0
         self._goto(CruiseState.PRESS_MAIN_OFF, now)
 
-  def _session_over(self, brake: bool | None) -> bool:
-    """A brake ends the session anywhere; without brake information only the cruise itself may keep going, and while
-    the prerequisites are lost the grace decides."""
-    if not self.armed or self.state == CruiseState.FAULT:
-      return False
-    if brake is True:
-      return True
-    return brake is None and self.precond_ok and self.state not in (CruiseState.INIT, CruiseState.ACTIVE,
-                                                                    CruiseState.TAP, CruiseState.PRESS_CANCEL,
-                                                                    CruiseState.PRESS_MAIN_OFF)
+  def _needs_brake(self) -> bool:
+    """Without brake information only the cruise itself may keep going, and while the prerequisites are lost the grace
+    decides."""
+    return self.armed and self.precond_ok and self.state not in (CruiseState.INIT, CruiseState.ACTIVE, CruiseState.TAP,
+                                                                 CruiseState.PRESS_CANCEL, CruiseState.PRESS_MAIN_OFF,
+                                                                 CruiseState.FAULT)
 
   def _on_set_lamp_lost(self, now: int, follow_active: bool) -> None:
     while self._drops and now - self._drops[0] > CruiseParams.UNEXPECTED_DROP_WINDOW_NANOS:

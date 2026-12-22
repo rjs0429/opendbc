@@ -93,6 +93,7 @@ class Sim:
     self.urgent = False
     self.lamps_valid = True
     self.clu1_fresh = True
+    self.brake: bool | None = None
     self.request = ButtonRequest.NONE
 
   def step(self, long_press=False):
@@ -101,8 +102,8 @@ class Sim:
     lamp_main, lamp_set = self.ecm.lamps(self.now)
     following = self.request != ButtonRequest.NONE
     self.sm.update(self.now, long_press, self.lamps_valid, lamp_main, lamp_set, self.v, self.precond, self.clu1_fresh,
-                   follow_active=following, request=self.request, coast_requested=self.request == ButtonRequest.CANCEL,
-                   urgent=self.urgent)
+                   brake=self.brake, follow_active=following, request=self.request,
+                   coast_requested=self.request == ButtonRequest.CANCEL, urgent=self.urgent)
     return self.sm.state
 
   def run_until(self, predicate, limit):
@@ -279,6 +280,36 @@ class TestCruiseStateMachine(unittest.TestCase):
 
     self.assertEqual(CruiseState.IDLE, sim.run(CruiseParams.SET_READY_TIMEOUT_NANOS + 5 * LAMP_LATENCY))
     self.assertFalse(sim.ecm.main)
+
+  def test_brake_calls_an_engagement_off(self):
+    cases = {
+      "MAIN on its way": (60., lambda sim: sim.ecm.main_edges == 1),
+      "waiting for the speed": (0., lambda sim: sim.sm.state == CruiseState.WAIT_SET_READY),
+      "SET on its way": (60., lambda sim: sim.sm.state == CruiseState.PRESS_SET),
+    }
+    for name, (v_kph, reached) in cases.items():
+      with self.subTest(name):
+        sim = Sim(LaggingEcm(), v_kph=v_kph)
+        sim.run(STABLE)
+        sim.step(long_press=True)
+        while not reached(sim):
+          sim.step()
+        sim.brake = True
+        sim.run(5 * FRAME)
+        sim.brake = False
+        sim.v = 60.
+        self.assertEqual(CruiseState.IDLE, sim.run(5 * SECOND_NANOS))
+        self.assertFalse(sim.ecm.main)
+
+  def test_long_press_with_the_brake_down_presses_nothing(self):
+    sim = Sim()
+    sim.run(STABLE)
+    sim.brake = True
+    sim.step(long_press=True)
+    for _ in range(100):
+      sim.step()
+      self.assertFalse(sim.sm.buttons_pressed)
+    self.assertEqual(CruiseState.IDLE, sim.sm.state)
 
   def test_main_press_without_lamp_faults_after_retries(self):
     sim = Sim(FakeEcm(main_responds=False))
