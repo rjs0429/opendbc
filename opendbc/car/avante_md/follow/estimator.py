@@ -51,6 +51,11 @@ class SetSpeedEstimator:
   def v_set_likely(self) -> float:
     return self._candidate(self._likeliest()) if self._pending is not None else self.v_set
 
+  @property
+  def last_tap_silent(self) -> bool:
+    """Whether the engine did not answer the latest tap and the speed has yet to show if it registered."""
+    return self._pending is not None and self._last is not None and self._last[1][0] > 0.5
+
   def reset(self) -> None:
     self.__init__()
 

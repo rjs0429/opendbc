@@ -54,10 +54,10 @@ class FollowController:
     self._downhill_nanos: int | None = None
     self._grade_nanos: int | None = None
     self._captured = False
-    self._taps_since_commit: list[int] = []
     self._down_misses = 0
     self._down_paused_nanos: int | None = None
     self._pedal_since: int | None = None
+    self._released_nanos: int | None = None
     self._pedal_captured = False
     self._captured_under_pedal = False
 
@@ -81,19 +81,20 @@ class FollowController:
       self._resync = False
       self._captured = False
       self._captured_under_pedal = False
-      self._clear_taps()
+      self._released_nanos = None
+      self._clear_misses()
     elif lamp_set and not self._lamp_set_prev:
       self.estimator.capture(now, v_cluster)
       self._captured = True
       self._captured_under_pedal = pedal
-      self._clear_taps()
+      self._clear_misses()
       if self.v_user_kph is None:
         self.v_user_kph = v_cluster
     self._lamp_set_prev = lamp_set and cruise.armed
 
     self._update_grade(now, pitch, signals, a_ego)
     self._update_kickdown(now, signals)
-    released = self._update_pedal(now, pedal)
+    self._update_pedal(now, pedal)
 
     heard = self.response.update(now, signals, lamp_set)
     if heard is not None:
@@ -103,6 +104,7 @@ class FollowController:
 
     if not (cruise.armed and plan.valid):
       self._down_since = None
+      self._released_nanos = None  # a planner that starts over knows no lead at first
       return ButtonRequest.NONE
     # Coasting only lowers output, so it does not wait for the powertrain signals.
     if cruise.state == CruiseState.ACTIVE and plan.coast:
@@ -112,7 +114,7 @@ class FollowController:
       return ButtonRequest.NONE
 
     if cruise.state == CruiseState.ACTIVE:
-      return self._active_request(now, plan, v_cluster, pedal, released)
+      return self._active_request(now, plan, v_cluster, pedal)
     if cruise.state == CruiseState.COAST:
       return self._coast_request(now, plan, cruise, v_cluster)
     return ButtonRequest.NONE
@@ -122,7 +124,6 @@ class FollowController:
     if cruise.tap_event is not None:
       self.estimator.tap(now, cruise.tap_event)
       self.response.start(now - CruiseParams.TAP_NANOS, cruise.tap_event)
-      self._taps_since_commit.append(cruise.tap_event)
 
   def _steady(self, now: int, lamp_set: bool, signals: FollowSignals) -> bool:
     if self.grade_pct <= SetSpeedParams.STEADY_MIN_GRADE_PCT:
@@ -131,10 +132,9 @@ class FollowController:
     return (lamp_set and signals.valid and not signals.brake and not signals.gas and not recovering and
             self.grade_pct < SetSpeedParams.STEADY_MAX_GRADE_PCT and not self._kicked_down(now))
 
-  def _clear_taps(self) -> None:
+  def _clear_misses(self) -> None:
     self._down_misses = 0
     self._down_paused_nanos = None
-    self._taps_since_commit.clear()
 
   def _count_down_misses(self, now: int) -> None:
     if self._down_paused_nanos is not None and now - self._down_paused_nanos >= P.TAP_DOWN_PAUSE_NANOS:
@@ -143,45 +143,48 @@ class FollowController:
     steps = self.estimator.last_commit_steps
     if steps is None:
       return
-    if self._taps_since_commit:
-      self._down_misses = self._down_misses + 1 if steps == 0 else 0
-      if self._down_misses >= P.TAP_DOWN_MISS_LIMIT and self._down_paused_nanos is None:
-        self._down_paused_nanos = now
-    self._taps_since_commit.clear()
+    self._down_misses = self._down_misses + 1 if steps == 0 else 0
+    if self._down_misses >= P.TAP_DOWN_MISS_LIMIT and self._down_paused_nanos is None:
+      self._down_paused_nanos = now
     self.estimator.last_commit_steps = None
 
-  def _update_pedal(self, now: int, pedal: bool) -> bool:
-    """Whether the driver has just let go of a press long enough to have set a new speed."""
+  def _update_pedal(self, now: int, pedal: bool) -> None:
+    """Keeps when the driver let go of a press long enough to have set a new speed."""
     if pedal:
       if self._pedal_since is None:
         self._pedal_since = now
         self._pedal_captured = False
-      return False
-    released = self._pedal_since is not None and now - self._pedal_since >= P.CAPTURE_PEDAL_NANOS
+        self._captured_under_pedal = False
+      self._released_nanos = None
+      return
+    if self._pedal_since is not None and now - self._pedal_since >= P.CAPTURE_PEDAL_NANOS:
+      self._released_nanos = now
     self._pedal_since = None
-    return released
 
-  def _capture_wanted(self, plan: FollowPlan, v_cluster: float, v_set: float, pedal: bool, released: bool) -> bool:
+  def _capture_wanted(self, now: int, plan: FollowPlan, v_cluster: float, v_set: float, pedal: bool) -> bool:
     if self.v_user_kph is None or v_cluster < P.RESYNC_MIN_SPEED_KPH:
       return False
     plan_ok = plan.v_target_kph >= v_cluster - P.CAPTURE_PLAN_MARGIN_KPH
+    below = v_set < self.v_user_kph - P.TARGET_DEADBAND_KPH
     if pedal:
       reached = v_cluster >= self.v_user_kph - P.CAPTURE_USER_MARGIN_KPH
-      below = v_set < self.v_user_kph - P.TARGET_DEADBAND_KPH
       if reached and below and plan_ok and not self._pedal_captured:
         self._pedal_captured = True
         return True
       return False
-    if not released:
+    if self._released_nanos is None or now - self._released_nanos > P.CAPTURE_WAIT_NANOS:
       return False
     under_pedal, self._captured_under_pedal = self._captured_under_pedal, False
-    if v_cluster > self.v_user_kph + P.TARGET_DEADBAND_KPH:
-      return False
-    if v_cluster >= v_set + P.CAPTURE_MIN_GAIN_KPH:
-      return plan_ok
+    gained = v_cluster >= v_set + P.CAPTURE_MIN_GAIN_KPH
+    allowed = (plan_ok and plan.v_target_kph >= v_set + P.CAPTURE_MIN_GAIN_KPH and
+               v_cluster <= self.v_user_kph + P.TARGET_DEADBAND_KPH)
+    if not (gained and below):
+      self._released_nanos = None
+    if gained:
+      return allowed
     return under_pedal and v_cluster <= v_set - P.CAPTURE_MIN_LOSS_KPH
 
-  def _active_request(self, now: int, plan: FollowPlan, v_cluster: float, pedal: bool, released: bool) -> ButtonRequest:
+  def _active_request(self, now: int, plan: FollowPlan, v_cluster: float, pedal: bool) -> ButtonRequest:
     est = self.estimator
     v_set = est.v_set_likely
     error = plan.v_target_kph - v_set
@@ -189,15 +192,13 @@ class FollowController:
     if est.needs_resync and v_cluster >= P.RESYNC_MIN_SPEED_KPH:
       self._resync = True
       return ButtonRequest.CANCEL
-    if est.valid and self._captured and self._capture_wanted(plan, v_cluster, v_set, pedal, released):
+    if est.valid and self._captured and self._capture_wanted(now, plan, v_cluster, v_set, pedal):
       self._resync = True
       return ButtonRequest.CANCEL
-    # A tap waits until the engine's answer is in and the estimator has resolved it, unless the set speed is
-    # already several steps off. Nothing is tapped while the driver's pedal decides the speed.
-    far = error <= -P.PENDING_OVERRIDE_STEPS * P.TAP_STEP_KPH
-    burst = far and len(self._taps_since_commit) < P.PENDING_BURST_TAPS
-    if (pedal or not est.valid or est.needs_resync or not self._captured or self.response.busy or
-        (est.pending and not burst)):
+    # A tap waits for the engine's answer to the last one, for the speed to settle a silent one, and for the car to
+    # follow the set speed down. Nothing is tapped while the driver's pedal decides the speed.
+    waiting = self.response.busy or est.last_tap_silent or v_cluster - v_set >= P.TAP_AHEAD_STEPS * P.TAP_STEP_KPH
+    if pedal or not est.valid or est.needs_resync or not self._captured or waiting:
       self._down_since = None
       return ButtonRequest.NONE
 

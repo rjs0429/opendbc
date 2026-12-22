@@ -96,11 +96,9 @@ class FollowParams:
   # SET- taps the estimator judged unheard in a row before trimming down pauses.
   TAP_DOWN_MISS_LIMIT = 2
   TAP_DOWN_PAUSE_NANOS = 30_000_000_000
-  # A tap is normally held back until the estimator has resolved the previous one, which costs several
-  # seconds. An error this many steps wide is too far off to wait, and is closed by a burst of up to
-  # PENDING_BURST_TAPS taps that the estimator then resolves together.
-  PENDING_OVERRIDE_STEPS = 2
-  PENDING_BURST_TAPS = 3
+  # No more taps while the car is this many steps above the set speed: the throttle is closed there, so a lower set
+  # speed slows it no more, and a car that stays there may not have heard them.
+  TAP_AHEAD_STEPS = 3
   RESYNC_MIN_SPEED_KPH = 44.
   # Coasting this slow, with no lead to fall back from, means the driver is handling the traffic.
   COAST_DISARM_SPEED_KPH = 30.
@@ -128,6 +126,8 @@ class FollowParams:
   CAPTURE_USER_MARGIN_KPH = 0.5
   # The plan has to accept the speed: a lead too close for it leaves the old set speed to slow the car.
   CAPTURE_PLAN_MARGIN_KPH = 1.0
+  # Once a lead is passed the plan takes a while to rise, so it may accept the speed this long after the release.
+  CAPTURE_WAIT_NANOS = 6_000_000_000
   # A speed set under the pedal and lost before the release is taken again at the release speed: the ECM regains
   # lost speed with a kickdown.
   CAPTURE_MIN_LOSS_KPH = 1.0
