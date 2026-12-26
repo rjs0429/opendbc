@@ -32,6 +32,7 @@ def vsm1_torque(dat: bytes) -> int:
 
 class FakeCarState:
   def __init__(self):
+    self.lat_active = True
     self.vsm1_rx_raw = normal_vsm1()
     self.vsm1_rx_nanos = 0
     self.vsm1_normal = True
@@ -317,6 +318,7 @@ class TestAvanteMdCarController(unittest.TestCase):
 
     losses = {
       "disengaged": disengage,
+      "switched off, selfdrived silent": lambda CC, CS: setattr(CS, "lat_active", False),
       "ESC active": lambda CC, CS: setattr(CS, "vsm1_normal", False),
       "temporary fault": lambda CC, CS: setattr(CS.out, "steerFaultTemporary", True),
       "permanent fault": lambda CC, CS: setattr(CS.out, "steerFaultPermanent", True),

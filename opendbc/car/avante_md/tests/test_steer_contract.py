@@ -4,9 +4,10 @@ and while steering is withheld."""
 import unittest
 
 from opendbc.car import gen_empty_fingerprint, structs
-from opendbc.car.avante_md.carcontroller import CarController
+from opendbc.car.avante_md.carcontroller import AVANTE_CONTROL_READY_STABILIZE_NANOS, CarController
 from opendbc.car.avante_md.interface import CarInterface
 from opendbc.car.avante_md.tests.test_carcontroller import FakeCarState
+from opendbc.car.avante_md.tests.test_cruise import panda_nanos
 from opendbc.car.avante_md.values import CAR
 from opendbc.safety.tests import common
 from opendbc.safety.tests import test_avante_md as panda
@@ -58,6 +59,9 @@ class TestSteerContract(unittest.TestCase):
     for sign in (1, -1):
       with self.subTest(sign=sign):
         self.assertEqual([], self._rejected_frames(sign, withheld))
+
+  def test_torque_waits_for_pandas_stabilization(self):
+    self.assertGreaterEqual(AVANTE_CONTROL_READY_STABILIZE_NANOS, panda_nanos("AVANTE_MD_STABILIZE_US") + FRAME_US * 1000)
 
 
 if __name__ == "__main__":

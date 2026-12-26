@@ -6,8 +6,8 @@ from unittest import mock
 from opendbc.can import CANPacker
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.avante_md.avantecan import CLU1, VSM1, VSM1_STALE_NANOS, vsm1_checksum
-from opendbc.car.avante_md.carstate import AVANTE_ESC_CHECKSUM_LATCH_FRAMES, AVANTE_FAULT_PERMANENT_FRAMES, AVANTE_RX_LIMIT_NANOS, \
-                                          AVANTE_SETTLE_NANOS, CarState, MomentaryButtonDoubleClick
+from opendbc.car.avante_md.carstate import AVANTE_ESC_CHECKSUM_LATCH_FRAMES, AVANTE_ESC_SETTLE_NANOS, AVANTE_FAULT_PERMANENT_FRAMES, \
+                                          AVANTE_RX_LIMIT_NANOS, AVANTE_SETTLE_NANOS, CLU2, CarState, MomentaryButtonDoubleClick
 from opendbc.car.avante_md.follow.signals import EMS6
 from opendbc.car.avante_md.values import CruiseParams
 from opendbc.car.avante_md.interface import CarInterface
@@ -80,9 +80,10 @@ class TestAvanteMdCarState(unittest.TestCase):
     self.sub["VSM2"]["CR_Mdps_StrTq"] = 0
     self.sub["VSM2"]["CR_Mdps_OutTq"] = 0
 
-  def _update(self, vsm1=None, crossed=()):
+  def _update(self, vsm1=None, crossed=(), missing=None):
     self.nanos += 10_000_000  # 10 ms
-    self.CS.update_raw_frames([(self.nanos, [*OTHER_FRAMES, (VSM1, vsm1 or normal_vsm1(), CanBus.MAIN), *crossed])])
+    others = [frame for frame in OTHER_FRAMES if frame[0] != missing]
+    self.CS.update_raw_frames([(self.nanos, [*others, (VSM1, vsm1 or normal_vsm1(), CanBus.MAIN), *crossed])])
     return self.CS.update(self.parsers)
 
   def _update_no_vsm1(self):
@@ -151,6 +152,22 @@ class TestAvanteMdCarState(unittest.TestCase):
       self.assertTrue(self._eco_hold(CruiseParams.HOLD_NANOS + 5 * 10_000_000))
       self.assertTrue(self.CS.openpilot_requested)
 
+  def test_eco_already_on_at_start_is_no_press(self):
+    for quiet_updates in (0, 5):
+      for on_nanos in (1_000_000_000, 2 * CruiseParams.HOLD_NANOS):
+        with (self.subTest(quiet_updates=quiet_updates, on_nanos=on_nanos),
+              mock.patch("opendbc.car.avante_md.carstate.time.monotonic", lambda: self.nanos * 1e-9)):
+          self.setUp()
+          for _ in range(quiet_updates):
+            self._update(missing=CLU2)
+          self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
+          on_since = self.nanos
+          while self.nanos - on_since < on_nanos:
+            self._update()
+            self.assertFalse(self.CS.cruise_long_press)
+          self.assertTrue(self._eco_hold(CruiseParams.HOLD_NANOS + 5 * 10_000_000))
+          self.assertTrue(self.CS.openpilot_requested)
+
   # ── Interface params ──────────────────────────────────────────────────────────
 
   def test_interface_params_are_lat_only_and_allow_standstill_steering(self):
@@ -185,16 +202,17 @@ class TestAvanteMdCarState(unittest.TestCase):
     self.assertFalse(ret.buttonEnable)
 
   def test_eco_single_click_does_not_disable(self):
-    D = MomentaryButtonDoubleClick.DEBOUNCE_FRAMES
-    for _ in range(D):
-      self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 1
-      self._update()
-    self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = 0
-    ret = self._update()
+    for level in (0, 1):
+      with self.subTest(level=level), mock.patch("opendbc.car.avante_md.carstate.time.monotonic", lambda: self.nanos * 1e-9):
+        self.setUp()
+        for eco, seconds in ((level, 0.1), (1 - level, MomentaryButtonDoubleClick.DOUBLE_CLICK_INTERVAL + 0.1)):
+          self.sub["CLU2"]["CF_Clu_ActiveEcoSW"] = eco
+          for _ in range(round(seconds * 100)):
+            ret = self._update()
 
-    self.assertTrue(self.CS.openpilot_requested)
-    self.assertTrue(self.CS.lat_active)
-    self.assertTrue(ret.buttonEnable)
+        self.assertTrue(self.CS.openpilot_requested)
+        self.assertTrue(self.CS.lat_active)
+        self.assertTrue(ret.buttonEnable)
 
   def test_eco_double_click_toggles_back_on(self):
     self._eco_double_click()  # disable
@@ -483,6 +501,29 @@ class TestAvanteMdCarState(unittest.TestCase):
     while self.nanos - split < AVANTE_SETTLE_NANOS:
       ret = self._update()
       self.assertFalse(ret.buttonEnable)
+    self.assertTrue(self._update().buttonEnable)
+
+  def test_engaging_waits_after_the_esc_steered(self):
+    self._update()
+    cancels = 0
+    for _ in range(6):
+      for vsm1 in [esc_active_vsm1()] * 8 + [normal_vsm1()] * 25:
+        ret = self._update(vsm1)
+        cancels += len(ret.buttonEvents)
+        self.assertFalse(ret.buttonEnable)
+    self.assertEqual(1, cancels)
+
+    self._update(esc_active_vsm1())
+    steered = self.nanos
+    while self.nanos - steered < AVANTE_ESC_SETTLE_NANOS:
+      self.assertFalse(self._update().buttonEnable)
+    self.assertTrue(self._update().buttonEnable)
+
+  def test_a_corrupt_esc_frame_delays_nothing(self):
+    corrupt = bytearray(normal_vsm1())
+    corrupt[7] ^= 0xFF
+    self._update(bytes(corrupt))
+    self.assertFalse(self.CS.lat_active)
     self.assertTrue(self._update().buttonEnable)
 
   def test_urgent_cruise_causes(self):

@@ -42,7 +42,8 @@ class CarController(CarControllerBase):
     CS.openpilot_enabled = CC.enabled
 
     vsm1_fresh = CS.vsm1_rx_raw is not None and (now_nanos - CS.vsm1_rx_nanos) <= VSM1_STALE_NANOS
-    car_ready = (CS.vsm1_normal and
+    car_ready = (CS.lat_active and
+                 CS.vsm1_normal and
                  vsm1_fresh and
                  not CS.out.steerFaultTemporary and
                  not CS.out.steerFaultPermanent)

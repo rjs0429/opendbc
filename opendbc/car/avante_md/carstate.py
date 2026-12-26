@@ -55,6 +55,8 @@ AVANTE_JOINED_NANOS = 50_000_000
 # panda checks once a second that every message arrives, so right after the harness splits the buses it can report some
 # as missing until the next check. Engaging waits that out.
 AVANTE_SETTLE_NANOS = 1_500_000_000
+# The ESC may steer the car again right after it stops, so engaging waits this long.
+AVANTE_ESC_SETTLE_NANOS = 500_000_000
 
 
 class MomentaryButtonDoubleClick:
@@ -131,7 +133,7 @@ class EcoLongPress:
   def __init__(self, hold_nanos: int):
     self.hold_nanos = hold_nanos
     self.consumed = False
-    self._level = 0
+    self._level: int | None = None
     self._raw_btn = 0
     self._raw_count = 0
     self._press_nanos: int | None = None
@@ -148,8 +150,9 @@ class EcoLongPress:
       self._raw_count = 1
 
     if self._raw_count >= self.DEBOUNCE_FRAMES and current_btn != self._level:
+      # The switch latches, so one that is on from the start was not pressed now.
+      self._press_nanos = now_nanos if current_btn and self._level is not None else None
       self._level = current_btn
-      self._press_nanos = now_nanos if current_btn else None
       self._fired = False
 
     long_press = (self._level == 1 and not self._fired and self._press_nanos is not None and
@@ -198,6 +201,7 @@ class CarState(CarStateBase):
     self.cruise_precond = False
     self.cruise_precond_urgent = False
     self.joined_nanos: int | None = None
+    self.esc_steer_nanos: int | None = None
 
     self.follow_decoder = FollowSignalDecoder()
     self.follow_signals = FollowSignals()
@@ -221,6 +225,8 @@ class CarState(CarStateBase):
             self.vsm1_rx_raw = bytes(dat)
             self.vsm1_rx_nanos = t
             self.vsm1_normal = vsm1_is_normal_state(self.vsm1_rx_raw)
+            if not self.vsm1_normal and vsm1_checksum_valid(self.vsm1_rx_raw):
+              self.esc_steer_nanos = t
             self.vsm1_new_frames.append(self.vsm1_rx_raw)
         elif src == CanBus.SUB and addr == CLU1:
           self.clu1_rx_raw = bytes(dat)
@@ -348,14 +354,15 @@ class CarState(CarStateBase):
     should_be_active = not unsafe_vehicle_state and not ret.steerFaultTemporary and not ret.steerFaultPermanent
     self.should_be_active = should_be_active
 
-    eco_signal = int(cp_sub.vl["CLU2"]["CF_Clu_ActiveEcoSW"])
-    self.cruise_long_press = self.eco_long.update(eco_signal, self.can_update_nanos)
-    if self.eco_long.consumed:
-      self.eco_btn.reset()
-    else:
-      _, eco_double_click = self.eco_btn.update(eco_signal)
-      if eco_double_click:
-        self.openpilot_requested = not self.openpilot_requested
+    if (CanBus.SUB, CLU2) in self.rx_nanos:  # until then the parser reads the switch as off
+      eco_signal = int(cp_sub.vl["CLU2"]["CF_Clu_ActiveEcoSW"])
+      self.cruise_long_press = self.eco_long.update(eco_signal, self.can_update_nanos)
+      if self.eco_long.consumed:
+        self.eco_btn.reset()
+      else:
+        _, eco_double_click = self.eco_btn.update(eco_signal)
+        if eco_double_click:
+          self.openpilot_requested = not self.openpilot_requested
 
     self.cruise_lamp_main = cp_main.vl["EMS6"]["CRUISE_LAMP_M"] != 0
     self.cruise_lamp_set = cp_main.vl["EMS6"]["CRUISE_LAMP_S"] != 0
@@ -368,7 +375,8 @@ class CarState(CarStateBase):
     esc_active = not vsm1_stale and not self.vsm1_normal
     self.cruise_precond_urgent = ret.parkingBrake or not forward_gear or esc_active
 
-    settled = since_joined > AVANTE_SETTLE_NANOS
+    since_esc_steer = self.can_update_nanos - self.esc_steer_nanos if self.esc_steer_nanos is not None else math.inf
+    settled = since_joined > AVANTE_SETTLE_NANOS and since_esc_steer > AVANTE_ESC_SETTLE_NANOS
     effective_active = should_be_active and self.openpilot_requested and settled
     button_events = []
     if self.lat_active and not effective_active:
