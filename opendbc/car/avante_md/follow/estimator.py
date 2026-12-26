@@ -136,7 +136,7 @@ class SetSpeedEstimator:
         self._mismatches += 1
         if self._mismatches >= P.MISMATCH_LIMIT:
           self._commit(self._likeliest())
-          self.needs_resync = True
+          self._doubt(z)
         return
       self._mismatches = 0
       posterior = {k: prior * self._likelihood(z, self._candidate(k)) for k, prior in self._pending.items()}
@@ -159,7 +159,12 @@ class SetSpeedEstimator:
       self._agreements = 0
       self._mismatches += 1
       if self._mismatches >= P.MISMATCH_LIMIT:
-        self.needs_resync = True
+        self._doubt(z)
+
+  def _doubt(self, z: float) -> None:
+    """Until a resync settles it, the speed the car holds is the better guess of the set speed."""
+    self.v_set = z
+    self.needs_resync = True
 
   def _likeliest(self) -> int:
     assert self._pending is not None

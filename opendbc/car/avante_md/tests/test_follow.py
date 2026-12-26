@@ -92,6 +92,7 @@ class TestSetSpeedEstimator(unittest.TestCase):
     self._hold(SetSpeedParams.SETTLE_AFTER_TAP_NANOS + SetSpeedParams.MISMATCH_LIMIT * WINDOW, 80. - 0.8 * STEP)
     self.assertFalse(self.est.pending)
     self.assertTrue(self.est.needs_resync)
+    self.assertAlmostEqual(80. - 0.8 * STEP, self.est.v_set)
 
   def test_speed_between_two_steps_is_not_evidence(self):
     for fraction in (0.4, 0.5, 0.6):
@@ -142,8 +143,10 @@ class TestSetSpeedEstimator(unittest.TestCase):
     self.est.capture(self.now, 80.)
     self._hold(SetSpeedParams.SETTLE_AFTER_CAPTURE_NANOS + (SetSpeedParams.MISMATCH_LIMIT - 1) * WINDOW, 82.)
     self.assertFalse(self.est.needs_resync)
+    self.assertEqual(80., self.est.v_set)
     self._hold(WINDOW, 82.)
     self.assertTrue(self.est.needs_resync)
+    self.assertEqual(82., self.est.v_set)
 
   def test_tap_without_capture_is_ignored(self):
     self.est.tap(self.now, 1)
@@ -1231,6 +1234,57 @@ class TestFollow(unittest.TestCase):
     self.assertFalse(sim.cruise.armed)
     self.assertFalse(sim.ecm.main)
 
+  def test_long_press_during_the_main_off_press_of_a_coast_ends_the_session(self):
+    sim = Sim(FakeEcm(cancel_works=False))
+    sim.engage()
+    sim.plan = FollowPlan(True, 70., -0.5, True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.PRESS_MAIN_OFF, 20 * SECOND))
+    sim.step(long_press=True)
+    sim.run(2 * SECOND)
+    self.assertFalse(sim.cruise.armed)
+
+    sim.plan = FollowPlan(True, 80., 0.2, False)
+    self.assertFalse(sim.run_until(lambda: sim.ecm.engaged, 20 * SECOND))
+    self.assertFalse(sim.ecm.main)
+
+  def test_long_press_while_the_buttons_go_unanswered_keeps_switching_off(self):
+    sim = Sim()
+    sim.engage()
+    sim.ecm.deaf = True
+    sim.step(long_press=True)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.FAULT, 20 * SECOND))
+    self.assertTrue(sim.ecm.engaged)
+
+    sim.step(long_press=True)
+    sim.ecm.deaf = False
+    sim.run(2 * CruiseParams.FAULT_RETRY_NANOS)
+    self.assertFalse(sim.ecm.engaged)
+    self.assertFalse(sim.ecm.main)
+
+  def test_long_press_while_the_lamps_are_quiet_switches_off(self):
+    for quiet_frames in (1, 5, 15):
+      with self.subTest(quiet_frames=quiet_frames):
+        sim = Sim()
+        sim.engage()
+        sim.lamps_valid = False
+        sim.step(long_press=True)
+        sim.run(quiet_frames * FRAME)
+        sim.lamps_valid = True
+        sim.run(5 * SECOND)
+        self.assertFalse(sim.ecm.engaged)
+        self.assertFalse(sim.ecm.main)
+
+  def test_long_press_as_the_lamps_come_back_switches_off(self):
+    sim = Sim()
+    sim.engage()
+    sim.lamps_valid = False
+    sim.step()
+    sim.lamps_valid = True
+    sim.step(long_press=True)
+    sim.run(5 * SECOND)
+    self.assertFalse(sim.ecm.engaged)
+    self.assertFalse(sim.ecm.main)
+
   def test_main_recapture_waits_for_the_prerequisites(self):
     sim = Sim(FakeEcm(cancel_works=False))
     sim.engage()
@@ -1394,9 +1448,99 @@ class TestFollow(unittest.TestCase):
     self.assertAlmostEqual(80., sim.ecm.v_set, delta=1.)
     self.assertAlmostEqual(80., sim.ecm.v, delta=1.)
 
+  def test_far_past_the_engaged_speed_comes_back_to_it(self):
+    sim = Sim()
+    sim.engage()
+    self._trim_to(sim, 70.)
+    self._press(sim, 4., lambda: sim.ecm.v >= 95.)
+    sim.ecm.pedal = None
+    sim.run(2 * SECOND)
+    sim.plan = FollowPlan(True, 80., 0.3, False)
+    sim.run(40 * SECOND)
+    self.assertAlmostEqual(80., sim.ecm.v_set, delta=FollowParams.TARGET_DEADBAND_KPH + 0.1)
+    self.assertAlmostEqual(80., sim.ecm.v, delta=FollowParams.TARGET_DEADBAND_KPH + 0.1)
+
+  def test_undecided_tap_is_not_set_again_under_the_pedal(self):
+    sim = Sim()
+    sim.engage()
+    limit = 80. + FollowParams.TARGET_DEADBAND_KPH
+    sim.plan = FollowPlan(True, 77., -0.1, False)
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.TAP, 5 * SECOND))
+    sim.run(300_000_000)
+
+    sim.ecm.pedal = 3.
+    self.assertTrue(sim.run_until(lambda: sim.ecm.v >= 95., 60 * SECOND))
+    sim.ecm.pedal = 0.
+    sim.run(SetSpeedParams.VERIFY_TIMEOUT_NANOS + 10 * SECOND)
+    self.assertTrue(sim.follow.estimator.needs_resync)
+    self.assertLessEqual(sim.ecm.v_set, limit)
+
+    sim.ecm.pedal = None
+    self.assertTrue(sim.run_until(lambda: sim.cruise.state == CruiseState.COAST, 40 * SECOND))
+    self.assertLessEqual(sim.ecm.v, limit)
+    self.assertTrue(sim.until_engaged(3 * SECOND))
+    self.assertFalse(sim.follow.estimator.needs_resync)
+
+  def test_resync_waits_for_the_release_below_the_engaged_speed_too(self):
+    sim = Sim()
+    sim.engage()
+    self._trim_to(sim, 60.)
+    self._press(sim, 3., lambda: sim.ecm.v >= 70.)
+    sim.ecm.pedal = 0.
+    sim.follow.estimator.needs_resync = True
+    sim.run(5 * SECOND)
+    self.assertEqual([], sim.requests)
+    sim.ecm.pedal = None
+    self.assertTrue(sim.run_until(lambda: ButtonRequest.CANCEL in sim.requests, SECOND))
+
+  def test_no_resync_where_the_ecm_may_refuse_the_set(self):
+    for v_kph, resynced in ((FollowParams.RESYNC_MIN_SPEED_KPH + 0.5, True), (FollowParams.RESYNC_MIN_SPEED_KPH - 0.5, False)):
+      with self.subTest(v_kph=v_kph):
+        sim = Sim()
+        sim.engage()
+        sim.plan = FollowPlan(True, v_kph, 0., False)
+        sim.ecm.v = sim.ecm.v_set = sim.follow.estimator.v_set = v_kph
+        sim.follow.estimator.needs_resync = True
+        sim.run(SECOND)
+        self.assertEqual(resynced, ButtonRequest.CANCEL in sim.requests)
+
+  def test_set_speed_taken_above_the_engaged_speed_is_still_resynced(self):
+    sim = Sim()
+    sim.engage()
+    self._trim_to(sim, 70.)
+    sim.plan = FollowPlan(True, 80., 0.3, False)
+    self._press(sim, 6., lambda: sim.ecm.v_set > 80. + FollowParams.TARGET_DEADBAND_KPH)
+    sim.ecm.pedal = None
+    sim.run(SECOND)
+    sim.follow.estimator.v_set -= FollowParams.TAP_STEP_KPH
+    sim.run(60 * SECOND)
+    self.assertTrue(sim.follow.estimator.resolved)
+    self.assertAlmostEqual(80., sim.ecm.v_set, delta=FollowParams.TARGET_DEADBAND_KPH)
+
+  def test_set_speed_too_high_to_resync_is_still_lowered(self):
+    sim = Sim()
+    sim.engage()
+    sim.ecm.v = sim.ecm.v_set = 80. + 2 * FollowParams.TARGET_DEADBAND_KPH
+    sim.follow.estimator.needs_resync = True
+    sim.run(5 * SECOND)
+    self.assertEqual([], sim.requests)
+    sim.plan = FollowPlan(True, 75., -0.1, False)
+    sim.run(3 * SECOND)
+    self.assertEqual([ButtonRequest.DECEL], sim.requests)
+
+  def test_set_speed_held_far_above_the_engaged_speed_comes_back_to_it(self):
+    sim = Sim()
+    sim.engage()
+    sim.ecm.v = sim.ecm.v_set = 80. + 3 * FollowParams.TAP_STEP_KPH
+    sim.run(60 * SECOND)
+    self.assertEqual(ButtonRequest.DECEL, sim.requests[0])
+    self.assertAlmostEqual(80., sim.ecm.v_set, delta=FollowParams.TARGET_DEADBAND_KPH)
+    self.assertAlmostEqual(sim.ecm.v_set, some(sim.follow.v_set_kph), delta=0.5)
+
   def test_plan_rising_after_the_release_still_sets_the_speed(self):
-    for v_release, wait, kept in ((78., SECOND, True), (85., SECOND, True),
-                                  (85., FollowParams.CAPTURE_WAIT_NANOS + SECOND, False)):
+    window = FollowParams.CAPTURE_WAIT_NANOS
+    for v_release, wait, kept in ((78., SECOND, True), (78., window + SECOND, False), (85., SECOND, True),
+                                  (85., window + SECOND, True), (85., window + 5 * SECOND, False)):
       with self.subTest(v_release=v_release, wait=wait):
         sim = Sim()
         sim.engage()
@@ -1460,6 +1604,15 @@ class TestFollow(unittest.TestCase):
     self.assertEqual([ButtonRequest.CANCEL, ButtonRequest.SET], sim.requests)
     self.assertLessEqual(sim.ecm.v_set, 73. + FollowParams.CAPTURE_PLAN_MARGIN_KPH)
 
+  def test_speed_gained_without_the_pedal_is_not_set(self):
+    sim = Sim()
+    sim.engage()
+    self._trim_to(sim, 70.)
+    sim.plan = FollowPlan(True, 80., 0.3, False)
+    sim.ecm.v = 78.
+    sim.run(20 * SECOND)
+    self.assertEqual([], sim.requests)
+
   def test_speed_gained_after_the_release_is_not_set(self):
     sim = Sim()
     sim.engage()
@@ -1471,6 +1624,18 @@ class TestFollow(unittest.TestCase):
     sim.ecm.v += 4.
     sim.plan = FollowPlan(True, 80., 0.3, False)
     sim.run(5 * SECOND)
+    self.assertEqual([], sim.requests)
+
+  def test_an_old_release_does_not_count_once_the_car_speeds_up_again(self):
+    sim = Sim()
+    sim.engage()
+    self._trim_to(sim, 70.)
+    self._press(sim, 2., lambda: sim.ecm.v >= 78.)
+    sim.ecm.pedal = None
+    sim.run(20 * SECOND)
+    sim.ecm.v = 84.
+    sim.plan = FollowPlan(True, 80., 0.3, False)
+    sim.run(20 * SECOND)
     self.assertEqual([], sim.requests)
 
   def test_a_plan_that_starts_over_does_not_set_the_released_speed(self):

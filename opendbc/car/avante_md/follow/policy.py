@@ -174,6 +174,8 @@ class FollowController:
       return False
     if self._released_nanos is None or now - self._released_nanos > P.CAPTURE_WAIT_NANOS:
       return False
+    if v_cluster > self.v_user_kph + P.TARGET_DEADBAND_KPH:
+      self._released_nanos = now  # the wait starts once the car is back at the engaged speed
     under_pedal, self._captured_under_pedal = self._captured_under_pedal, False
     gained = v_cluster >= v_set + P.CAPTURE_MIN_GAIN_KPH
     allowed = (plan_ok and plan.v_target_kph >= v_set + P.CAPTURE_MIN_GAIN_KPH and
@@ -184,21 +186,28 @@ class FollowController:
       return allowed
     return under_pedal and v_cluster <= v_set - P.CAPTURE_MIN_LOSS_KPH
 
+  def _resync_allowed(self, v_cluster: float, pedal: bool) -> bool:
+    """A resync makes the current speed the set speed, which must not end up above the engaged one."""
+    if pedal or self.v_user_kph is None:
+      return False
+    return P.RESYNC_MIN_SPEED_KPH <= v_cluster <= self.v_user_kph + P.TARGET_DEADBAND_KPH
+
   def _active_request(self, now: int, plan: FollowPlan, v_cluster: float, pedal: bool) -> ButtonRequest:
     est = self.estimator
     v_set = est.v_set_likely
     error = plan.v_target_kph - v_set
 
-    if est.needs_resync and v_cluster >= P.RESYNC_MIN_SPEED_KPH:
+    if est.needs_resync and self._resync_allowed(v_cluster, pedal):
       self._resync = True
       return ButtonRequest.CANCEL
     if est.valid and self._captured and self._capture_wanted(now, plan, v_cluster, v_set, pedal):
       self._resync = True
       return ButtonRequest.CANCEL
     # A tap waits for the engine's answer to the last one, for the speed to settle a silent one, and for the car to
-    # follow the set speed down. Nothing is tapped while the driver's pedal decides the speed.
+    # follow the set speed down, but not for a resync: a lower set speed is safe however far off the estimate is.
+    # Nothing is tapped while the driver's pedal decides the speed.
     waiting = self.response.busy or est.last_tap_silent or v_cluster - v_set >= P.TAP_AHEAD_STEPS * P.TAP_STEP_KPH
-    if pedal or not est.valid or est.needs_resync or not self._captured or waiting:
+    if pedal or not est.valid or not self._captured or waiting:
       self._down_since = None
       return ButtonRequest.NONE
 
