@@ -171,11 +171,15 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     dat[4] = (cnt & 0xF) | (cs << 4)            # checksum in high nibble
     return common.make_msg(2, 0x2B0, 5, bytes(dat))
 
+  @staticmethod
+  def _summed_msg(addr):
+    """A frame whose byte 7 is the sum of the others, which overflows a byte."""
+    dat = bytes([0x40] * 7)
+    return common.make_msg(0, addr, 8, dat + bytes([sum(dat) & 0xFF]))
+
   def _tcs1_msg(self):
     """TCS1: normal idle frame (staleness tracking only)."""
-    dat = bytearray(8)
-    # byte7 = sum(bytes 0-6) & 0xFF = 0 for all-zero payload
-    return common.make_msg(0, 0x153, 8, bytes(dat))
+    return self._summed_msg(0x153)
 
   def _tcs5_msg(self, speed_kph=0.0):
     """TCS5: wheel speed (used for vehicle speed update)."""
@@ -195,7 +199,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
 
   def _whl_pul_msg(self):
     """WHL_PUL: normal idle frame (staleness tracking only)."""
-    return common.make_msg(0, 0x4B1, 8, bytes(8))
+    return self._summed_msg(0x4B1)
 
   def _mdps1_msg(self):
     """MDPS1: normal idle frame (staleness tracking only)."""
@@ -504,6 +508,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.assertFalse(self._tx(self._clu1_tx_msg(payload, sw_main=1)))
 
   def test_main_edge_before_the_lamp_answers_cannot_switch_off(self):
+    self._auto_tx_time_us = 5_000_000  # the lamp's time to answer has long passed since the clock started
     self._main_switched_off()
     self.assertTrue(self._cruise_tx(gear_drive=False, main_lamp=True))
     self.assertFalse(self._cruise_tx(sw_main=1, main_lamp=True, gear_drive=False))
@@ -1045,7 +1050,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
 
   def test_vsm1_non_normal_blocks_all_openpilot_vsm1(self):
     """Even a zero-torque idle frame must be blocked when VSM1 is non-normal."""
-    self.safety.set_controls_allowed(True)
+    self._set_prereqs_normal_and_stabilized()
     self._refresh_prereqs_on_tx = False
     self.safety.safety_rx_hook(
       self._esc_vsm1_msg(torque=100, steer_req=1, ctr_mode=2))
@@ -1144,19 +1149,9 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
 
   def test_tcu2_valid_checksum_allows_tx_for_all_d_gears(self):
     """Good TCU2 checksum with any D-range gear must not block."""
+    self._set_prereqs_normal_and_stabilized()
     for gear in range(1, 7):
-      self.safety.set_safety_hooks(CarParams.SafetyModel.avanteMd, 0)
-      self.safety.init_tests()
-      self._tcu2_cnt = 0
-      self._clu1_cnt = 0
-      self._clu2_cnt = 0
-      self._vsm1_rx_cnt = 0
-      self._vsm2_cnt = 0
-      self._sas1_cnt = 0
-      self._auto_tx_time_us = 0
-      self._prereqs_stabilized = False
-      self._set_prev_torque(0)
-      self._set_prereqs_normal_and_stabilized()
+      self.safety.safety_rx_hook(self._tcu2_msg(gear=gear))
       self.assertTrue(self.safety.get_controls_allowed(),
                       f"controls_allowed should be True for gear={gear}")
 
@@ -1278,7 +1273,7 @@ class TestAvanteMdSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafety
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x164))
 
   def test_vsm1_fwd_blocked_after_recent_openpilot_tx(self):
-    """After openpilot sends VSM1 within 30 ms, stock VSM1 must be blocked."""
+    """After openpilot sends VSM1 within 40 ms, stock VSM1 must be blocked."""
     self.safety.set_controls_allowed(True)
     self._set_prev_torque(0)
     self._set_prereqs_normal_and_stabilized(10_000)
