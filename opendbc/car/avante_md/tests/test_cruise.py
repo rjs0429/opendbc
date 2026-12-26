@@ -3,7 +3,7 @@ import re
 import unittest
 from pathlib import Path
 
-from opendbc.car.avante_md.avantecan import CLU1, CLU1_SW_SET, StockFrames, create_clu1
+from opendbc.car.avante_md.avantecan import CLU1, CLU1_SW_CANCEL, CLU1_SW_SET, StockFrames, create_clu1
 from opendbc.car.avante_md.carstate import EcoLongPress
 from opendbc.car.avante_md.cruise import ButtonRequest, CruiseState, CruiseStateMachine
 from opendbc.car.avante_md.values import CanBus, CruiseParams
@@ -28,7 +28,7 @@ MAIN_FAULT_BUDGET = CruiseParams.MAX_PRESS_ATTEMPTS * (CruiseParams.MAIN_PRESS_N
 
 
 class FakeEcm:
-  """Minimal model of the measured ECM behavior: CruiseSwMain is an edge toggle, SwState 2 sets."""
+  """Minimal model of the measured ECM behavior: CruiseSwMain is an edge toggle, SwState 2 sets, SwState 4 cancels."""
 
   def __init__(self, main=False, set_=False, main_responds=True, set_responds=True):
     self.main = main
@@ -59,6 +59,9 @@ class FakeEcm:
         self.set = True
     else:
       self._set_since = None
+
+    if sw_state == CLU1_SW_CANCEL:
+      self.set = False
 
   def lamps(self, now):
     return self.main, self.set
@@ -391,12 +394,47 @@ class TestCruiseStateMachine(unittest.TestCase):
     self.assertEqual(0, sim.sm.sw_main)
     self.assertLess(sim.now, CruiseParams.MAIN_PRESS_NANOS + CruiseParams.MAIN_SETTLE_NANOS)
 
-  def test_long_press_is_ignored_while_a_press_is_running(self):
+  def test_long_press_ends_an_engagement_the_ecm_does_not_answer(self):
     sim = Sim(FakeEcm(main_responds=False))
     sim.run(STABLE)
     sim.step(long_press=True)
     sim.run(3 * FRAME)
-    self.assertEqual(CruiseState.PRESS_MAIN_ON, sim.step(long_press=True))
+    sim.step(long_press=True)
+    self.assertFalse(sim.run_until(lambda: sim.sm.buttons_pressed, MAIN_FAULT_BUDGET))
+    self.assertEqual(CruiseState.IDLE, sim.sm.state)
+
+  def test_a_short_lamp_loss_resumes_what_was_under_way(self):
+    for name, v_kph, cancel_works, request, state in (
+        ("waiting for the speed", 0., True, ButtonRequest.NONE, CruiseState.WAIT_SET_READY),
+        ("coasting", 60., True, ButtonRequest.CANCEL, CruiseState.COAST),
+        ("coasting with MAIN off", 60., False, ButtonRequest.CANCEL, CruiseState.COAST)):
+      with self.subTest(name):
+        sim = Sim(v_kph=v_kph)
+        sim.brake = False
+        sim.engage()
+        sim.sm._cancel_unsupported_since = None if cancel_works else sim.now
+        sim.request = request
+        sim.run(5 * LAMP_LATENCY)
+        self.assertEqual(state, sim.sm.state)
+        sim.lamps_valid = False
+        self.assertEqual(CruiseState.INIT, sim.step())
+        sim.lamps_valid = True
+        self.assertEqual(state, sim.step())
+
+  def test_a_short_lamp_loss_does_not_stop_a_switch_off(self):
+    for precond in (True, False):
+      with self.subTest(precond=precond):
+        sim = Sim()
+        sim.engage()
+        sim.precond = precond
+        sim.step(long_press=True)
+        sim.step()
+        self.assertTrue(sim.sm.buttons_pressed)
+        sim.lamps_valid = False
+        sim.step()
+        sim.lamps_valid = True
+        self.assertEqual(CruiseState.IDLE, sim.run(3 * SECOND_NANOS))
+        self.assertFalse(sim.ecm.main)
 
   def test_release_outlasts_the_panda_press_end_by_a_cluster_frame(self):
     self.assertGreaterEqual(CruiseParams.RELEASE_NANOS, RELEASE_FLOOR + CLUSTER_FRAME)

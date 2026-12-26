@@ -200,7 +200,7 @@ class CruiseStateMachine:
     self.cancel_unsupported = self._cancel_unsupported_since is not None
 
     lasting_loss = self._update_precond(now, precond, urgent)
-    if (lasting_loss or brake is True) and (self.armed or self._engaging):
+    if (lasting_loss or brake is True or long_press) and (self.armed or self._engaging):
       self._disarm()
       self._off_due = True
 
@@ -260,7 +260,6 @@ class CruiseStateMachine:
     elif self.state == CruiseState.PRESS_MAIN_ON:
       # An off request or a lost prerequisite cuts the attempt: MAIN is let go, an edge already sent settles, and the
       # lamp decides without another press.
-      self._off_requested |= long_press
       self._main_cut |= not self.precond_ok
       cut = self._off_requested or self._main_cut
       done = self._tap(now, lamp_main, CruiseParams.MAIN_PRESS_NANOS, CruiseParams.MAIN_SETTLE_NANOS,
@@ -284,7 +283,7 @@ class CruiseStateMachine:
 
     elif self.state == CruiseState.WAIT_SET_READY:
       in_range = CruiseParams.SET_SPEED_MIN_KPH <= v_cluster_kph <= CruiseParams.SET_SPEED_MAX_KPH
-      if long_press or now - self._entered >= CruiseParams.SET_READY_TIMEOUT_NANOS:
+      if now - self._entered >= CruiseParams.SET_READY_TIMEOUT_NANOS:
         self._switch_off(now)
       elif lamp_set:
         self._goto(CruiseState.ACTIVE, now)
@@ -301,9 +300,7 @@ class CruiseStateMachine:
         self._ready_since = None
 
     elif self.state == CruiseState.PRESS_SET:
-      if long_press:
-        self._switch_off(now)
-      elif not lamp_main:
+      if not lamp_main:
         self._goto(CruiseState.IDLE, now)
       elif lamp_set:
         self._set_attempts = 0
@@ -325,9 +322,7 @@ class CruiseStateMachine:
             self._goto(CruiseState.WAIT_SET_READY, now)
 
     elif self.state == CruiseState.ACTIVE:
-      if long_press:
-        self._switch_off(now)
-      elif not lamp_set:
+      if not lamp_set:
         self._on_set_lamp_lost(now, follow_active)
       elif request == ButtonRequest.CANCEL and (self.precond_ok or coast_requested):
         # Outside the prerequisites only a coast for the lead: SET could not take the speed back.
@@ -338,9 +333,7 @@ class CruiseStateMachine:
         self.sw_state = CLU1_SW_SET
 
     elif self.state == CruiseState.TAP:
-      if long_press:
-        self._switch_off(now)
-      elif not lamp_set:
+      if not lamp_set:
         self._goto(CruiseState.ACTIVE, now)
       elif now - self._entered < CruiseParams.TAP_NANOS and self.precond_stable and not self._tap_released:
         self.sw_state = CLU1_SW_SET
@@ -357,9 +350,7 @@ class CruiseStateMachine:
       attempts = CruiseParams.OFF_CANCEL_ATTEMPTS if self._off_cancel else CruiseParams.CANCEL_MAX_ATTEMPTS
       done = self._tap(now, not lamp_set, CruiseParams.CANCEL_PRESS_NANOS, CruiseParams.CANCEL_SETTLE_NANOS)
       self.sw_state = CLU1_SW_CANCEL if self._pressing else CLU1_SW_NONE
-      if long_press and not self._off_cancel:
-        self._switch_off(now)
-      elif not lamp_main:
+      if not lamp_main:
         self._off_cancel = False
         self._goto(CruiseState.IDLE, now)
       elif done is True and self._off_cancel:
@@ -383,8 +374,7 @@ class CruiseStateMachine:
           self._coast_with_main_off(now)
 
     elif self.state == CruiseState.COAST:
-      slow = v_cluster_kph < FollowParams.COAST_DISARM_SPEED_KPH and not coast_requested
-      if long_press or slow:
+      if v_cluster_kph < FollowParams.COAST_DISARM_SPEED_KPH and not coast_requested:
         self._switch_off(now)
       elif lamp_set:
         self._goto(CruiseState.ACTIVE, now)
@@ -408,7 +398,7 @@ class CruiseStateMachine:
 
     elif self.state == CruiseState.FAULT:
       if long_press:
-        self._goto(CruiseState.IDLE, now)
+        self._switch_off(now)
       elif self.armed and not lamp_set:
         self._disarm()
       elif lamp_main and now - self._entered >= CruiseParams.FAULT_RETRY_NANOS:
